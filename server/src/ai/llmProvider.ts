@@ -16,8 +16,8 @@ export interface LLMCompletionResult {
   error?: string;
 }
 
-export function getAIStatus(): AIStatus {
-  const { provider } = env.ai;
+function buildProviderStatus(provider: AIProviderName, autoDetected = false): AIStatus {
+  const suffix = autoDetected ? ' (auto-detected from .env)' : '';
   switch (provider) {
     case 'openai': {
       const configured = Boolean(env.ai.openaiApiKey);
@@ -27,7 +27,7 @@ export function getAIStatus(): AIStatus {
         model: env.ai.openaiModel,
         requiredEnvVar: 'OPENAI_API_KEY',
         message: configured
-          ? `OpenAI provider configured (${env.ai.openaiModel}).`
+          ? `OpenAI provider configured (${env.ai.openaiModel})${suffix}.`
           : 'AI not configured (no OPENAI_API_KEY in .env). Running in rule-based fallback mode.',
       };
     }
@@ -39,7 +39,7 @@ export function getAIStatus(): AIStatus {
         model: env.ai.geminiModel,
         requiredEnvVar: 'GEMINI_API_KEY',
         message: configured
-          ? `Google Gemini provider configured (${env.ai.geminiModel}).`
+          ? `Google Gemini provider configured (${env.ai.geminiModel})${suffix}.`
           : 'AI not configured (no GEMINI_API_KEY in .env). Running in rule-based fallback mode.',
       };
     }
@@ -51,7 +51,7 @@ export function getAIStatus(): AIStatus {
         model: env.ai.anthropicModel,
         requiredEnvVar: 'ANTHROPIC_API_KEY',
         message: configured
-          ? `Anthropic provider configured (${env.ai.anthropicModel}).`
+          ? `Anthropic provider configured (${env.ai.anthropicModel})${suffix}.`
           : 'AI not configured (no ANTHROPIC_API_KEY in .env). Running in rule-based fallback mode.',
       };
     }
@@ -63,7 +63,7 @@ export function getAIStatus(): AIStatus {
         model: env.ai.ollamaModel,
         requiredEnvVar: 'OLLAMA_BASE_URL',
         message: configured
-          ? `Ollama provider configured at ${env.ai.ollamaBaseUrl} (${env.ai.ollamaModel}).`
+          ? `Ollama provider configured at ${env.ai.ollamaBaseUrl} (${env.ai.ollamaModel})${suffix}.`
           : 'Ollama URL is not configured (set OLLAMA_BASE_URL in .env).',
       };
     }
@@ -76,6 +76,36 @@ export function getAIStatus(): AIStatus {
         message: 'Unknown AI_PROVIDER configured.',
       };
   }
+}
+
+export function getAIStatus(): AIStatus {
+  // Keep automated Vitest runs offline and deterministic unless live LLM testing is explicitly opted in
+  if (process.env.NODE_ENV === 'test' && process.env.TEST_USE_LIVE_LLM !== 'true') {
+    return {
+      provider: env.ai.provider,
+      configured: false,
+      model: env.ai.provider === 'gemini' ? env.ai.geminiModel : env.ai.openaiModel,
+      requiredEnvVar: env.ai.provider === 'gemini' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY',
+      message: 'AI running in deterministic test mode (NODE_ENV=test).',
+    };
+  }
+
+  const primary = buildProviderStatus(env.ai.provider);
+  if (primary.configured) {
+    return primary;
+  }
+
+  // If AI_PROVIDER key is empty, auto-detect any other configured cloud provider key in .env
+  const fallbackOrder: AIProviderName[] = ['gemini', 'openai', 'anthropic'];
+  for (const candidate of fallbackOrder) {
+    if (candidate === env.ai.provider) continue;
+    const candidateStatus = buildProviderStatus(candidate, true);
+    if (candidateStatus.configured) {
+      return candidateStatus;
+    }
+  }
+
+  return primary;
 }
 
 export async function callConfiguredLLM(params: {

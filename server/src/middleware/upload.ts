@@ -5,9 +5,22 @@ import crypto from 'crypto';
 import { env } from '../config/env';
 import { AppError } from './errorHandler';
 
-const ALLOWED_EXTENSIONS = new Set(['.pdf', '.csv', '.xlsx', '.xls', '.png', '.jpg', '.jpeg', '.webp']);
+const ALLOWED_EXTENSIONS = new Set([
+  '.pdf',
+  '.docx',
+  '.csv',
+  '.xlsx',
+  '.xls',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+]);
+
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/msword',
   'text/csv',
   'application/csv',
   'text/plain',
@@ -16,6 +29,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
+  'application/octet-stream',
 ]);
 
 export function ensureStorageDirectories(): void {
@@ -51,13 +65,23 @@ export const uploadDocument = multer({
   },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    if (!ALLOWED_EXTENSIONS.has(ext) || (!ALLOWED_MIME_TYPES.has(file.mimetype) && file.mimetype !== 'application/octet-stream')) {
-      cb(new AppError(`Unsupported file type (${ext} / ${file.mimetype}). Allowed: PDF, CSV, XLSX, PNG, JPG, WEBP.`, 400));
+    if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(file.mimetype)) {
+      cb(
+        new AppError(
+          `Unsupported file type (${ext} / ${file.mimetype}). Allowed: PDF, DOCX, XLSX, XLS, CSV, PNG, JPG, JPEG, WEBP.`,
+          400
+        )
+      );
       return;
     }
     cb(null, true);
   },
 });
+
+export const uploadMultipleDocuments = uploadDocument.fields([
+  { name: 'files', maxCount: 20 },
+  { name: 'file', maxCount: 1 },
+]);
 
 export const uploadStampImage = multer({
   storage: createMulterStorage(env.stampsDir),

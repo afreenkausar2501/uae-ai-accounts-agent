@@ -172,6 +172,12 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
       return this;
     }
 
+    ilike(col: string, val: string) {
+      const clean = String(val).replace(/^%|%$/g, '').replace(/'/g, "''");
+      this.filters.push(`LOWER(COALESCE(${col}, '')) LIKE LOWER('%${clean}%')`);
+      return this;
+    }
+
     or(expr: string) {
       const parts = expr.split(',').map((p) => {
         const [col, op, ...rest] = p.split('.');

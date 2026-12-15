@@ -1,9 +1,8 @@
 import { getSupabaseAdmin } from '../config/supabase';
-import { assertNoDbError, mapCompany } from '../db/mappers';
+import { assertNoDbError } from '../db/mappers';
 import { callConfiguredLLM, getAIStatus } from './llmProvider';
-import { evaluateVATEligibility, validateUAETRN, calculateCorporateTax } from '../config/uaeTaxRules';
-import { extractStructuredFieldsFromText } from '../document-processing/documentExtractor';
 import { IAdmin } from '../types/models';
+import { orchestrateAutomatedWorkflow, UploadedFileInput } from './workflowOrchestrator';
 
 export const MODULE_CATALOG = [
   { slug: 'data-entry', route: '/modules/data-entry', label: 'Data Entry' },
@@ -40,7 +39,7 @@ export function routeInstructionToModule(instruction: string): { module: string;
     { keywords: ['expir', 'trade license', 'expired', 'renewal'], slug: 'expiry-documents' },
     { keywords: ['compliance', 'deadline', 'calendar', 'overdue task'], slug: 'compliance' },
     { keywords: ['verify', 'verification', 'anomaly', 'duplicate', 'validate trn'], slug: 'data-verification' },
-    { keywords: ['enter', 'data entry', 'add company', 'import'], slug: 'data-entry' },
+    { keywords: ['enter', 'data entry', 'add company', 'import', 'process'], slug: 'data-entry' },
   ];
 
   for (const rule of rules) {
@@ -57,131 +56,101 @@ export async function runCentralAIAgent(params: {
   instruction: string;
   companyId?: string;
   documentText?: string;
+  files?: UploadedFileInput[];
   conversationId?: string;
 }) {
   const supabase = getSupabaseAdmin();
   const aiStatus = getAIStatus();
-  const target = routeInstructionToModule(params.instruction);
+  let target = routeInstructionToModule(params.instruction);
 
-  const companyPromise = params.companyId
-    ? supabase.from('companies').select('*').eq('id', params.companyId).is('deleted_at', null).maybeSingle()
-    : Promise.resolve({ data: null, error: null });
-
-  const todayIso = new Date().toISOString().slice(0, 10);
-
-  const [companyRes, approvalsRes, expiredDocsRes, overdueTasksRes, finRes] = await Promise.all([
-    companyPromise,
-    supabase.from('approvals').select('id', { count: 'exact', head: true }).eq('status', 'pending').is('deleted_at', null),
-    supabase.from('company_documents').select('id', { count: 'exact', head: true }).eq('expiry_status', 'expired').is('deleted_at', null),
-    supabase
-      .from('compliance_tasks')
-      .select('id', { count: 'exact', head: true })
-      .in('status', ['pending', 'overdue'])
-      .lt('due_date', todayIso)
-      .is('deleted_at', null),
-    params.companyId
-      ? supabase.from('financial_records').select('type, amount_aed').eq('company_id', params.companyId).is('deleted_at', null)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
-
-  const company = companyRes.data ? mapCompany(companyRes.data) : null;
-  const pendingApprovalsCount = approvalsRes.count || 0;
-  const expiredDocsCount = expiredDocsRes.count || 0;
-  const overdueComplianceCount = overdueTasksRes.count || 0;
-  const finRows = (finRes.data || []) as Array<{ type: string; amount_aed: number }>;
-
-  const extractedFromDoc = params.documentText ? extractStructuredFieldsFromText(params.documentText) : null;
-
-  const missingFields: string[] = [];
-  const inconsistencies: string[] = [];
-  const suggestedFields: Record<string, unknown> = {};
-
-  if (company) {
-    if (!company.trn) missingFields.push('Company TRN (15 digits)');
-    else {
-      const trnCheck = validateUAETRN(company.trn);
-      if (!trnCheck.valid) inconsistencies.push(`Invalid TRN format: ${trnCheck.reason}`);
+  // If LLM is configured, use LLM first to identify the most accurate module
+  if (aiStatus.configured) {
+    const routeLlm = await callConfiguredLLM({
+      systemPrompt: `Identify the single best primary module slug from: ${MODULE_CATALOG.map((m) => m.slug).join(', ')}. Reply with JSON {"module":"<slug>"} only.`,
+      userPrompt: JSON.stringify({
+        instruction: params.instruction,
+        files: (params.files || []).map((f) => ({ name: f.originalname, type: f.extracted.detectedDocumentType })),
+      }),
+      jsonMode: true,
+    });
+    if (routeLlm.executionMode === 'llm' && routeLlm.text) {
+      try {
+        const parsed = JSON.parse(routeLlm.text) as { module?: string };
+        const matched = MODULE_CATALOG.find((m) => m.slug === parsed.module);
+        if (matched) target = { module: matched.slug, route: matched.route, label: matched.label };
+      } catch {
+        // Keep keyword match
+      }
     }
-    if (!company.tradeLicenseNumber) missingFields.push('Trade License Number');
-    if (!company.tradeLicenseExpiry) missingFields.push('Trade License Expiry Date');
   }
 
-  if (extractedFromDoc) {
-    if (extractedFromDoc.trn) suggestedFields.trn = extractedFromDoc.trn;
-    if (extractedFromDoc.tradeLicenseNumber) suggestedFields.tradeLicenseNumber = extractedFromDoc.tradeLicenseNumber;
-    if (extractedFromDoc.expiryDate) suggestedFields.expiryDate = extractedFromDoc.expiryDate;
-    if (extractedFromDoc.iban) suggestedFields.iban = extractedFromDoc.iban;
-    if (extractedFromDoc.emails[0]) suggestedFields.email = extractedFromDoc.emails[0];
-    if (extractedFromDoc.amountsAED.length > 0) suggestedFields.detectedAmountsAED = extractedFromDoc.amountsAED.slice(0, 10);
-  }
-
-  const incomeTotal = finRows.filter((f) => f.type === 'income').reduce((s, f) => s + Number(f.amount_aed || 0), 0);
-  const expenseTotal = finRows.filter((f) => f.type === 'expense').reduce((s, f) => s + Number(f.amount_aed || 0), 0);
-
-  const computedFigures: Record<string, unknown> = {};
-  if (target.module.includes('vat')) {
-    computedFigures.vatEligibility = evaluateVATEligibility({
-      trailing12MonthsTaxableTurnoverAED: incomeTotal,
-      expectedNext30DaysTaxableTurnoverAED: 0,
-    });
-  }
-  if (target.module.includes('ct')) {
-    computedFigures.corporateTaxEstimate = calculateCorporateTax({
-      accountingProfitAED: Math.max(0, incomeTotal - expenseTotal),
-      annualRevenueAED: incomeTotal,
-      taxPeriodEnd: todayIso,
-    });
-  }
+  // Execute automated multi-module workflow engine
+  const orchestration = await orchestrateAutomatedWorkflow({
+    admin: params.admin,
+    instruction: params.instruction,
+    companyId: params.companyId,
+    primaryModule: target.module,
+    files: params.files || [],
+  });
 
   let assistantResponse = '';
-  let executionMode: 'llm' | 'deterministic_fallback' | 'unconfigured' = 'deterministic_fallback';
+  let executionMode: 'llm' | 'deterministic_fallback' = 'deterministic_fallback';
+  let llmError: string | undefined;
 
   if (aiStatus.configured) {
     const llmResult = await callConfiguredLLM({
-      systemPrompt: `You are the UAE AI Accounts Department Agent for an accounting and tax consultancy in the UAE.
-Never execute external FTA submissions, legal declarations, or final signatures without explicit human admin approval.
-Always reference AED currency, UAE FTA rules (VAT 5% Federal Decree-Law No. 8 of 2017, Corporate Tax 9% above 375,000 AED Federal Decree-Law No. 47 of 2022), and mark outputs as subject to Admin Review.`,
+      systemPrompt: `You are the UAE AI Accounts Department Agent.
+Summarize the ACTUAL database execution results below concisely and professionally.
+Never invent figures or claim an unapproved filing/signature was submitted externally.
+Always list the company, executed tasks, missing info, generated PDFs, and pending Admin approvals.`,
       userPrompt: JSON.stringify({
         instruction: params.instruction,
-        detectedModule: target,
-        company: company ? { name: company.name, trn: company.trn, emirate: company.emirate, tradeLicenseNumber: company.tradeLicenseNumber } : null,
-        financialSummaryAED: { incomeTotal, expenseTotal },
-        extractedFromDoc,
-        missingFields,
-        inconsistencies,
-        computedFigures,
-        systemSnapshot: { pendingApprovalsCount, expiredDocsCount, overdueComplianceCount },
+        company: orchestration.company ? { name: orchestration.company.name, trn: orchestration.company.trn } : null,
+        executedModules: orchestration.executedModules,
+        completedTasks: orchestration.completedTasks,
+        failedTasks: orchestration.failedTasks,
+        missingFields: orchestration.missingFields,
+        inconsistencies: orchestration.inconsistencies,
+        generatedDocuments: orchestration.generatedDocuments,
+        approvalsCreated: orchestration.approvalsCreated,
       }),
     });
 
     if (llmResult.executionMode === 'llm' && llmResult.text) {
       assistantResponse = llmResult.text;
       executionMode = 'llm';
-    } else {
-      assistantResponse = `LLM provider (${aiStatus.provider}) returned an error: ${llmResult.error}. Falling back to structured UAE rule analysis.`;
-      executionMode = 'deterministic_fallback';
+    } else if (llmResult.error) {
+      llmError = llmResult.error;
     }
   }
 
-  if (!assistantResponse || executionMode === 'deterministic_fallback') {
-    const lines = [
-      `Routed to **${target.label}** (\`${target.route}\`).`,
-      company ? `Active Company: **${company.name}** (${company.emirate}).` : 'No specific company selected — operating at portfolio scope.',
-      `System Snapshot: ${pendingApprovalsCount} pending approvals, ${expiredDocsCount} expired documents, ${overdueComplianceCount} overdue compliance tasks.`,
-    ];
-    if (Object.keys(suggestedFields).length > 0) {
-      lines.push(`Extracted Document Fields: ${JSON.stringify(suggestedFields)}`);
+  if (!assistantResponse) {
+    const lines: string[] = [];
+    lines.push(
+      orchestration.extractedDocuments.length > 0
+        ? '**Document processing completed.**'
+        : `**Automated workflow executed via ${target.label}.**`
+    );
+    if (orchestration.company) {
+      lines.push(`**Company:** ${orchestration.company.name}${orchestration.company.trn ? ` (TRN: ${orchestration.company.trn})` : ''}`);
     }
-    if (missingFields.length > 0) {
-      lines.push(`Missing Mandatory Fields: ${missingFields.join(', ')}.`);
+    if (orchestration.completedTasks.length > 0) {
+      lines.push(`**Results:**\n${orchestration.completedTasks.map((t) => `- ${t}`).join('\n')}`);
     }
-    if (inconsistencies.length > 0) {
-      lines.push(`Detected Inconsistencies: ${inconsistencies.join('; ')}.`);
+    if (orchestration.failedTasks.length > 0) {
+      lines.push(`**Failed Tasks:**\n${orchestration.failedTasks.map((t) => `- ${t}`).join('\n')}`);
     }
-    if (!aiStatus.configured) {
-      lines.push(`AI Provider Note: ${aiStatus.message}`);
+    if (orchestration.missingFields.length > 0) {
+      lines.push(`**Missing Information Identified:**\n${orchestration.missingFields.map((m) => `- ${m}`).join('\n')}`);
     }
-    lines.push('Human-in-the-Loop Guardrail: All drafts, filings, and official actions require explicit Admin approval before finalization.');
+    if (orchestration.inconsistencies.length > 0) {
+      lines.push(`**Inconsistencies Detected:**\n${orchestration.inconsistencies.map((i) => `- ${i}`).join('\n')}`);
+    }
+    if (llmError) {
+      lines.push(`**AI Provider Error:** ${llmError}`);
+    } else if (!aiStatus.configured) {
+      lines.push(`**AI Provider Status:** ${aiStatus.message} (Set \`${aiStatus.requiredEnvVar}\` in \`.env\` to enable live LLM reasoning.)`);
+    }
     assistantResponse = lines.join('\n\n');
   }
 
@@ -202,7 +171,7 @@ Always reference AED currency, UAE FTA rules (VAT 5% Federal Decree-Law No. 8 of
       .from('ai_conversations')
       .insert({
         admin_id: params.admin.id,
-        company_id: company?.id || null,
+        company_id: orchestration.company?.id || null,
         title: params.instruction.slice(0, 60),
       })
       .select('id')
@@ -217,18 +186,29 @@ Always reference AED currency, UAE FTA rules (VAT 5% Federal Decree-Law No. 8 of
     .insert({
       conversation_id: conversationId,
       admin_id: params.admin.id,
-      company_id: company?.id || null,
+      company_id: orchestration.company?.id || null,
       module: target.module,
       instruction: params.instruction,
       provider_used: `${aiStatus.provider}:${aiStatus.model}`,
       execution_mode: executionMode,
-      extracted_data: extractedFromDoc || null,
-      suggested_fields: suggestedFields,
-      missing_fields: missingFields,
-      inconsistencies,
-      recommended_next_step: `Review prepared output in ${target.label} and submit for Admin approval if ready.`,
-      requires_approval: true,
-      status: 'pending_review',
+      extracted_data: {
+        documents: orchestration.extractedDocuments,
+        timeline: orchestration.timeline,
+        generatedDocuments: orchestration.generatedDocuments,
+      },
+      suggested_fields: {
+        executedModules: orchestration.executedModules,
+        completedTasks: orchestration.completedTasks,
+      },
+      missing_fields: orchestration.missingFields,
+      inconsistencies: orchestration.inconsistencies,
+      recommended_next_step:
+        orchestration.approvalsCreated.length > 0
+          ? 'Review and approve the prepared tasks in Admin Approvals.'
+          : `Review processed records in ${target.label}.`,
+      requires_approval: orchestration.approvalsCreated.length > 0,
+      approval_id: orchestration.approvalsCreated[0]?.id || null,
+      status: orchestration.failedTasks.length > 0 ? 'error' : 'completed',
     })
     .select('id')
     .single();
@@ -258,10 +238,17 @@ Always reference AED currency, UAE FTA rules (VAT 5% Federal Decree-Law No. 8 of
     executionMode,
     aiStatus,
     assistantResponse,
-    suggestedFields,
-    missingFields,
-    inconsistencies,
-    computedFigures,
-    requiresApproval: true,
+    company: orchestration.company,
+    executedModules: orchestration.executedModules,
+    timeline: orchestration.timeline,
+    completedTasks: orchestration.completedTasks,
+    failedTasks: orchestration.failedTasks,
+    missingFields: orchestration.missingFields,
+    inconsistencies: orchestration.inconsistencies,
+    extractedDocuments: orchestration.extractedDocuments,
+    generatedDocuments: orchestration.generatedDocuments,
+    approvalsCreated: orchestration.approvalsCreated,
+    computedFigures: orchestration.computedFigures,
+    requiresApproval: orchestration.approvalsCreated.length > 0,
   };
 }

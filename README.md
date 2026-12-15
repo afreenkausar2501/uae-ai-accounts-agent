@@ -1,5 +1,5 @@
 # UAE AI Accounts Department Agent
-#AfreenKausar
+
 A production-oriented, AI-powered Accounts and Tax Compliance Management System designed for accounting and tax consultancy firms operating in the **United Arab Emirates (UAE)**, backed by **Supabase PostgreSQL**, **Row Level Security (RLS)**, and **Supabase Storage**.
 
 ## Key Capabilities
