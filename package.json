@@ -1,0 +1,18 @@
+{
+  "name": "uae-ai-accounts-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "UAE AI Accounts Department Agent - Production-oriented AI-powered Accounts and Tax Compliance Management System",
+  "scripts": {
+    "check:env": "npm --prefix server run check:env",
+    "db:migrate": "npm --prefix server run db:migrate",
+    "dev": "npm --prefix server run check:env && concurrently -n SERVER,CLIENT -c blue,teal \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "test": "npm --prefix server test && npm --prefix client test",
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "seed": "npm --prefix server run check:env && npm --prefix server run seed"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

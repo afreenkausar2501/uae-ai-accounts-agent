@@ -1,0 +1,29 @@
+services:
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: uae-accounts-server
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env
+    environment:
+      PORT: 5000
+    volumes:
+      - server_storage:/app/storage
+
+  client:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+    container_name: uae-accounts-client
+    restart: unless-stopped
+    depends_on:
+      - server
+    ports:
+      - "5173:80"
+
+volumes:
+  server_storage:

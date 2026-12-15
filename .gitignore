@@ -1,0 +1,35 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+server/dist/
+client/dist/
+
+# Runtime file storage & backups (keep directory placeholders only)
+server/storage/uploads/*
+server/storage/generated/*
+server/storage/stamps/*
+server/storage/backups/*
+!server/storage/**/.gitkeep
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+.env.*
+!.env.example
+server/storage/backups/
+server/storage/uploads/
+
+.env.*
+!.env.example
+server/storage/backups/
+server/storage/uploads/
