@@ -39,7 +39,18 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
 
   const mig0004Path = path.resolve(__dirname, '../../../../supabase/migrations/202612160004_backups_tax_rules_audit.sql');
   if (fs.existsSync(mig0004Path)) {
-    pgDb.public.none(sanitizeForPgMem(fs.readFileSync(mig0004Path, 'utf8')));
+    const clean0004 = sanitizeForPgMem(fs.readFileSync(mig0004Path, 'utf8')).replace(/\^100\\\\\\\\d\{12\}\$/g, '^100\\\\d{12}$');
+    pgDb.public.none(clean0004);
+  }
+
+  const mig0006Path = path.resolve(__dirname, '../../../../supabase/migrations/202612160006_fix_trn_pattern_and_history.sql');
+  if (fs.existsSync(mig0006Path)) {
+    // Strip jsonb_set update unsupported by pg-mem while applying ALTER TABLE lineage columns
+    const clean0006 = sanitizeForPgMem(fs.readFileSync(mig0006Path, 'utf8')).replace(
+      /UPDATE public\.tax_rule_versions\s+SET rules_payload[\s\S]*?;/gi,
+      ''
+    );
+    pgDb.public.none(clean0006);
   }
 
   const JSONB_COLS = new Set([

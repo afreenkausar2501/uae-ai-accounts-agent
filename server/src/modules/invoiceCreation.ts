@@ -6,7 +6,7 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, mapInvoice } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateTaxInvoicePdf } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -110,9 +110,10 @@ router.post('/', validateBody(invoiceSchema), async (req: AuthRequest, res: Resp
     if (!cust) throw new AppError('Customer not found', 404);
   }
 
+  const rules = await resolveApprovedTaxRules({ asOfDate: data.issueDate.slice(0, 10) });
   const totals = computeInvoiceTotals(data.items);
   const invoiceNumber = generateCode('INV');
-  const history = [{ status: 'draft', changedBy: req.admin!.email, changedAt: new Date().toISOString(), note: 'Draft invoice created' }];
+  const history = [{ status: 'draft', changedBy: req.admin!.email, changedAt: new Date().toISOString(), note: `Draft invoice created (${rules.version})` }];
 
   const { data: invRow, error: invErr } = await supabase
     .from('invoices')
@@ -133,7 +134,7 @@ router.post('/', validateBody(invoiceSchema), async (req: AuthRequest, res: Resp
       taxable_amount_aed: totals.taxableAmountAED,
       vat_total_aed: totals.vatTotalAED,
       grand_total_aed: totals.grandTotalAED,
-      rule_version: CURRENT_TAX_RULE_VERSION,
+      rule_version: rules.version,
       status: 'draft',
       notes: data.notes || null,
       history,

@@ -6,7 +6,8 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION, validateUAETRN } from '../config/uaeTaxRules';
+import { validateUAETRN } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -94,6 +95,7 @@ router.post('/', validateBody(vatRegSchema), async (req: AuthRequest, res: Respo
     iban: data.iban,
   };
 
+  const approvedRules = await resolveApprovedTaxRules();
   const { data: inserted, error: insErr } = await supabase
     .from('vat_registrations')
     .insert({
@@ -102,7 +104,7 @@ router.post('/', validateBody(vatRegSchema), async (req: AuthRequest, res: Respo
       declaration_id: data.declarationId || null,
       business_details: businessDetails,
       supporting_document_ids: docs.map((d) => d.id),
-      rule_version: CURRENT_TAX_RULE_VERSION,
+      rule_version: approvedRules.version,
       verification_issues: verificationIssues,
       status: 'draft',
       notes: data.notes || null,
@@ -198,7 +200,8 @@ router.patch('/:id/tracking', async (req: AuthRequest, res: Response) => {
 
   const updates: Record<string, unknown> = {};
   if (trnIssued) {
-    const trnCheck = validateUAETRN(trnIssued);
+    const approvedRules = await resolveApprovedTaxRules();
+    const trnCheck = validateUAETRN(trnIssued, approvedRules.version);
     if (!trnCheck.valid) throw new AppError(trnCheck.reason || 'Invalid UAE TRN', 400);
     updates.trn_issued = trnIssued;
     await supabase.from('companies').update({ trn: trnIssued, vat_registered: true }).eq('id', regCase.company_id);

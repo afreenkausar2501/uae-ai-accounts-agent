@@ -285,4 +285,71 @@ describe('Audit Logs, Versioned UAE Tax Rules & Supabase Storage Backups', () =>
     const afterLogs = await request(app).get('/api/system/audit-logs').set('Authorization', `Bearer ${token}`);
     expect(afterLogs.body.logs.some((l: { action: string }) => l.action === 'ATTEMPTED_AUDIT_LOG_MUTATION')).toBe(true);
   });
+
+  it('6. Validates JSON schema & business rules, compares versions, restores draft safely, and isolates drafts from live modules', async () => {
+    // Validate double-escaped trnPattern detection & impossible threshold rejection
+    const badPayload = serializeTaxRulePayload(UAE_TAX_RULES_REGISTRY['UAE-TAX-2025.1']);
+    badPayload.vat.trnPattern = '^100\\\\d{12}$';
+    badPayload.vat.voluntaryRegistrationThresholdAED = 500000;
+
+    const valRes = await request(app)
+      .post('/api/system/tax-rules/validate-payload')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ rulesPayload: badPayload });
+    expect(valRes.status).toBe(200);
+    expect(valRes.body.validation.businessValid).toBe(false);
+    expect(valRes.body.validation.businessErrors.some((e: string) => e.includes('voluntaryRegistrationThresholdAED'))).toBe(true);
+    expect(valRes.body.validation.businessErrors.some((e: string) => e.includes('trnPattern'))).toBe(true);
+
+    // Create an unapproved draft with altered 12% VAT rate -> must NEVER affect live invoice/VAT modules
+    const unapprovedDraftPayload = serializeTaxRulePayload(UAE_TAX_RULES_REGISTRY['UAE-TAX-2025.1']);
+    unapprovedDraftPayload.vat.standardRate = 0.12;
+    const unapprovedDraft = await request(app)
+      .post('/api/system/tax-rules')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        version: 'UAE-TAX-2099.DRAFT',
+        effectiveFrom: '2026-01-01',
+        officialSourceReference: 'Draft Legislative Proposal Under Review — Do Not Activate',
+        changeSummary: 'Hypothetical 12% VAT draft test',
+        rulesPayload: unapprovedDraftPayload,
+      });
+    expect(unapprovedDraft.status).toBe(201);
+
+    // Live calculation & module-bindings must continue using approved UAE-TAX-2026.1 (5% VAT), NOT the draft!
+    const bindingsRes = await request(app)
+      .get('/api/system/tax-rules/module-bindings')
+      .set('Authorization', `Bearer ${token}`);
+    expect(bindingsRes.status).toBe(200);
+    expect(bindingsRes.body.activeVersion).toBe('UAE-TAX-2026.1');
+    expect(bindingsRes.body.bindings.length).toBe(15);
+
+    const calcLive = await request(app)
+      .post('/api/system/tax-rules/validate-calculation')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        taxPeriodEnd: '2026-06-30',
+        trailing12MonthsTaxableTurnoverAED: 400000,
+      });
+    expect(calcLive.status).toBe(200);
+    expect(calcLive.body.validation.vatCheck.standardVatRate).toBe(0.05);
+
+    // Restore archived UAE-TAX-2025.1 as a new draft without altering archived 2025.1
+    const allRules = await request(app).get('/api/system/tax-rules').set('Authorization', `Bearer ${token}`);
+    const arch2025 = allRules.body.versionRecords.find((r: { version: string }) => r.version === 'UAE-TAX-2025.1');
+    const restoreDraftRes = await request(app)
+      .post(`/api/system/tax-rules/${arch2025.id}/restore-draft`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ newVersion: 'UAE-TAX-2025.RESTORED' });
+    expect(restoreDraftRes.status).toBe(201);
+    expect(restoreDraftRes.body.ruleVersion.approvalStatus).toBe('draft');
+    expect(restoreDraftRes.body.ruleVersion.parentVersion).toBe('UAE-TAX-2025.1');
+
+    // Compare two versions via API
+    const compRes = await request(app)
+      .get(`/api/system/tax-rules/compare?versionA=${arch2025.id}&versionB=${unapprovedDraft.body.ruleVersion.id}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(compRes.status).toBe(200);
+    expect(compRes.body.comparison.diffs.some((d: { path: string }) => d.path === 'vat.standardRate')).toBe(true);
+  });
 });

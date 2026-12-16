@@ -5,9 +5,10 @@ import {
   Database,
   Download,
   Eye,
-  FileCode2,
+  GitCompare,
   HardDrive,
   HardDriveDownload,
+  History,
   Lock,
   Plus,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api, extractErrorMessage, openProtectedFile } from '../services/api';
 import { AlertBanner, Card, LoadingSpinner } from '../components/ui';
+import { inspectJsonSyntaxAndRules, TaxRuleJsonEditor } from '../components/TaxRuleJsonEditor';
 
 interface InfrastructureStatus {
   configured: boolean;
@@ -163,7 +165,7 @@ export const AuditBackupPage: React.FC = () => {
   const [confirmFileName, setConfirmFileName] = useState('');
   const [restoring, setRestoring] = useState(false);
 
-  // Tax rule editor state
+  // Tax rule editor & versioning state
   const [selectedRuleId, setSelectedRuleId] = useState<string>('');
   const [showNewDraftForm, setShowNewDraftForm] = useState(false);
   const [draftVersionCode, setDraftVersionCode] = useState('UAE-TAX-2026.1');
@@ -172,8 +174,22 @@ export const AuditBackupPage: React.FC = () => {
   const [draftSourceRef, setDraftSourceRef] = useState('');
   const [draftChangeSummary, setDraftChangeSummary] = useState('');
   const [ruleJsonText, setRuleJsonText] = useState('');
-  const [jsonSyntaxError, setJsonSyntaxError] = useState('');
+  const [savedRuleJsonText, setSavedRuleJsonText] = useState('');
   const [savingRule, setSavingRule] = useState(false);
+  const [validatingServer, setValidatingServer] = useState(false);
+  const [serverRuleErrors, setServerRuleErrors] = useState<string[]>([]);
+  const [serverRuleWarnings, setServerRuleWarnings] = useState<string[]>([]);
+  const [savePreviewDiffs, setSavePreviewDiffs] = useState<
+    Array<{ path: string; changeType: string; previousValue: unknown; newValue: unknown }> | null
+  >(null);
+  const [compareVersionA, setCompareVersionA] = useState('');
+  const [compareVersionB, setCompareVersionB] = useState('');
+  const [compareResult, setCompareResult] = useState<{
+    versionA: TaxRuleVersionRecord;
+    versionB: TaxRuleVersionRecord;
+    diffs: Array<{ path: string; changeType: string; previousValue: unknown; newValue: unknown }>;
+  } | null>(null);
+  const [showRuleHistory, setShowRuleHistory] = useState(false);
 
   // Audit filters
   const [auditSearch, setAuditSearch] = useState('');
@@ -201,9 +217,20 @@ export const AuditBackupPage: React.FC = () => {
         records.find((r) => r.isActive) ||
         records[0];
       if (initialRule) {
+        const formatted = JSON.stringify(initialRule.rulesPayload, null, 2);
         setSelectedRuleId(initialRule.id);
-        setRuleJsonText(JSON.stringify(initialRule.rulesPayload, null, 2));
-        setJsonSyntaxError('');
+        setRuleJsonText(formatted);
+        setSavedRuleJsonText(formatted);
+        setDraftEffectiveFrom(initialRule.effectiveFrom);
+        setDraftEffectiveUntil(initialRule.effectiveUntil || '');
+        setDraftSourceRef(initialRule.officialSourceReference);
+        setDraftChangeSummary(initialRule.changeSummary || '');
+        setServerRuleErrors([]);
+        setServerRuleWarnings([]);
+      }
+      if (records.length >= 2) {
+        setCompareVersionA((prev) => prev || records[0].id);
+        setCompareVersionB((prev) => prev || records[1].id);
       }
     } catch (e) {
       setErr(extractErrorMessage(e));
@@ -222,24 +249,24 @@ export const AuditBackupPage: React.FC = () => {
   );
 
   const handleSelectRule = (rule: TaxRuleVersionRecord) => {
+    const formatted = JSON.stringify(rule.rulesPayload, null, 2);
     setShowNewDraftForm(false);
+    setSavePreviewDiffs(null);
     setSelectedRuleId(rule.id);
-    setRuleJsonText(JSON.stringify(rule.rulesPayload, null, 2));
+    setRuleJsonText(formatted);
+    setSavedRuleJsonText(formatted);
     setDraftEffectiveFrom(rule.effectiveFrom);
     setDraftEffectiveUntil(rule.effectiveUntil || '');
     setDraftSourceRef(rule.officialSourceReference);
     setDraftChangeSummary(rule.changeSummary || '');
-    setJsonSyntaxError('');
+    setServerRuleErrors([]);
+    setServerRuleWarnings([]);
   };
 
   const handleJsonEditorChange = (value: string) => {
     setRuleJsonText(value);
-    try {
-      JSON.parse(value);
-      setJsonSyntaxError('');
-    } catch (parseErr) {
-      setJsonSyntaxError(parseErr instanceof Error ? parseErr.message : 'Invalid JSON syntax');
-    }
+    setServerRuleErrors([]);
+    setServerRuleWarnings([]);
   };
 
   const triggerBackup = async () => {
@@ -348,35 +375,155 @@ export const AuditBackupPage: React.FC = () => {
   const startNewDraftFromSelected = () => {
     const base = selectedRule || ruleVersions[0];
     setShowNewDraftForm(true);
+    setSavePreviewDiffs(null);
     setDraftVersionCode(`UAE-TAX-${new Date().getFullYear()}.draft`);
     setDraftEffectiveFrom(new Date().toISOString().slice(0, 10));
     setDraftEffectiveUntil('');
     setDraftSourceRef(base?.officialSourceReference || '');
     setDraftChangeSummary('Draft regulatory parameter update for administrator review.');
     if (base) {
-      setRuleJsonText(JSON.stringify(base.rulesPayload, null, 2));
-      setJsonSyntaxError('');
+      const formatted = JSON.stringify(base.rulesPayload, null, 2);
+      setRuleJsonText(formatted);
+      setSavedRuleJsonText(formatted);
+      setServerRuleErrors([]);
+      setServerRuleWarnings([]);
     }
   };
 
-  const createDraftRule = async () => {
-    if (jsonSyntaxError || savingRule) return;
+  const validateOnServer = async (): Promise<boolean> => {
+    const localCheck = inspectJsonSyntaxAndRules(ruleJsonText);
+    if (!localCheck.syntaxValid || !localCheck.parsedObject) {
+      setServerRuleErrors(localCheck.schemaErrors);
+      return false;
+    }
+    setValidatingServer(true);
+    setErr('');
+    try {
+      const res = await api.post('/system/tax-rules/validate-payload', {
+        rulesPayload: localCheck.parsedObject,
+        compareAgainstVersionId: selectedRule?.id,
+        effectiveFrom: draftEffectiveFrom || selectedRule?.effectiveFrom,
+        effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
+        officialSourceReference: draftSourceRef || selectedRule?.officialSourceReference,
+      });
+      const v = res.data.validation;
+      const combinedErrors = [...(v.schemaErrors || []), ...(v.businessErrors || [])];
+      setServerRuleErrors(combinedErrors);
+      setServerRuleWarnings(v.businessWarnings || []);
+      if (combinedErrors.length === 0) {
+        setMsg(
+          v.businessWarnings?.length
+            ? `JSON & schema valid with ${v.businessWarnings.length} review flag(s).`
+            : 'JSON syntax, Zod schema, and UAE business rules passed validation.'
+        );
+      }
+      return combinedErrors.length === 0;
+    } catch (e) {
+      setErr(extractErrorMessage(e));
+      return false;
+    } finally {
+      setValidatingServer(false);
+    }
+  };
+
+  const openSaveDraftPreview = async () => {
+    const localCheck = inspectJsonSyntaxAndRules(ruleJsonText);
+    if (!localCheck.syntaxValid || !localCheck.schemaValid || !localCheck.businessValid || !localCheck.parsedObject) {
+      setErr('Fix JSON syntax, schema, or business validation errors before saving.');
+      return;
+    }
+    // If editing a locked historical version, auto-prepare a new draft version code cleanly
+    const isLocked = Boolean(!showNewDraftForm && selectedRule && (selectedRule.approvalStatus === 'active' || selectedRule.approvalStatus === 'archived'));
+    if (isLocked && selectedRule) {
+      setShowNewDraftForm(true);
+      setDraftVersionCode(`${selectedRule.version}-DRAFT-${new Date().toISOString().slice(5, 10).replace('-', '')}`);
+      setDraftEffectiveFrom(new Date().toISOString().slice(0, 10));
+      setDraftEffectiveUntil('');
+      setDraftSourceRef(selectedRule.officialSourceReference);
+      setDraftChangeSummary(`Derived from ${selectedRule.version}`);
+    }
+
+    setValidatingServer(true);
+    setErr('');
+    try {
+      const res = await api.post('/system/tax-rules/validate-payload', {
+        rulesPayload: localCheck.parsedObject,
+        compareAgainstVersionId: selectedRule?.id,
+        effectiveFrom: draftEffectiveFrom || selectedRule?.effectiveFrom,
+        effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
+        officialSourceReference: draftSourceRef || selectedRule?.officialSourceReference,
+      });
+      const v = res.data.validation;
+      const combinedErrors = [...(v.schemaErrors || []), ...(v.businessErrors || [])];
+      setServerRuleErrors(combinedErrors);
+      setServerRuleWarnings(v.businessWarnings || []);
+      if (combinedErrors.length > 0) {
+        setErr(combinedErrors.join(' | '));
+        return;
+      }
+      setSavePreviewDiffs(res.data.diffs || []);
+    } catch (e) {
+      setErr(extractErrorMessage(e));
+    } finally {
+      setValidatingServer(false);
+    }
+  };
+
+  const confirmAndSaveDraft = async () => {
+    if (savingRule) return;
     setErr('');
     setMsg('');
     setSavingRule(true);
     try {
       const parsedPayload = JSON.parse(ruleJsonText);
-      const res = await api.post('/system/tax-rules', {
-        version: draftVersionCode.trim(),
-        effectiveFrom: draftEffectiveFrom,
-        effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
-        officialSourceReference: draftSourceRef,
-        changeSummary: draftChangeSummary,
-        rulesPayload: parsedPayload,
+      const isUpdatingExistingDraft = Boolean(
+        !showNewDraftForm && selectedRule && selectedRule.approvalStatus !== 'active' && selectedRule.approvalStatus !== 'archived'
+      );
+
+      if (isUpdatingExistingDraft && selectedRule) {
+        const res = await api.put(`/system/tax-rules/${selectedRule.id}`, {
+          effectiveFrom: draftEffectiveFrom || selectedRule.effectiveFrom,
+          effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
+          officialSourceReference: draftSourceRef || selectedRule.officialSourceReference,
+          changeSummary: draftChangeSummary || 'Updated draft payload',
+          rulesPayload: parsedPayload,
+        });
+        setMsg(`Saved draft changes for "${res.data.ruleVersion.version}" and recorded audit entry.`);
+      } else {
+        const res = await api.post('/system/tax-rules', {
+          version: draftVersionCode.trim(),
+          parentVersion: selectedRule?.version || null,
+          effectiveFrom: draftEffectiveFrom,
+          effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
+          officialSourceReference: draftSourceRef || selectedRule?.officialSourceReference || '',
+          changeSummary: draftChangeSummary || 'New draft created in Rule Payload Editor',
+          rulesPayload: parsedPayload,
+        });
+        setShowNewDraftForm(false);
+        setSelectedRuleId(res.data.ruleVersion.id);
+        setMsg(`Created new draft tax rule "${res.data.ruleVersion.version}" without modifying historical rules.`);
+      }
+      setSavePreviewDiffs(null);
+      await load();
+    } catch (e) {
+      setErr(extractErrorMessage(e));
+    } finally {
+      setSavingRule(false);
+    }
+  };
+
+  const restoreVersionAsDraft = async (sourceRule: TaxRuleVersionRecord) => {
+    setErr('');
+    setMsg('');
+    setSavingRule(true);
+    try {
+      const stamp = new Date().toISOString().slice(11, 19).replace(/:/g, '');
+      const res = await api.post(`/system/tax-rules/${sourceRule.id}/restore-draft`, {
+        newVersion: `${sourceRule.version}-RESTORE-${stamp}`,
+        changeSummary: `Restored as draft from ${sourceRule.version}`,
       });
-      setShowNewDraftForm(false);
       setSelectedRuleId(res.data.ruleVersion.id);
-      setMsg(`Created draft tax rule "${res.data.ruleVersion.version}". Review and approve before activating.`);
+      setMsg(`Restored "${sourceRule.version}" as new draft "${res.data.ruleVersion.version}".`);
       await load();
     } catch (e) {
       setErr(extractErrorMessage(e));
@@ -385,26 +532,16 @@ export const AuditBackupPage: React.FC = () => {
     }
   };
 
-  const saveDraftEdits = async () => {
-    if (!selectedRule || jsonSyntaxError || savingRule) return;
+  const compareSelectedVersions = async () => {
+    if (!compareVersionA || !compareVersionB) return;
     setErr('');
-    setMsg('');
-    setSavingRule(true);
     try {
-      const parsedPayload = JSON.parse(ruleJsonText);
-      const res = await api.put(`/system/tax-rules/${selectedRule.id}`, {
-        effectiveFrom: draftEffectiveFrom || selectedRule.effectiveFrom,
-        effectiveUntil: draftEffectiveUntil ? draftEffectiveUntil : null,
-        officialSourceReference: draftSourceRef || selectedRule.officialSourceReference,
-        changeSummary: draftChangeSummary,
-        rulesPayload: parsedPayload,
-      });
-      setMsg(`Updated draft tax rule "${res.data.ruleVersion.version}".`);
-      await load();
+      const res = await api.get(
+        `/system/tax-rules/compare?versionA=${encodeURIComponent(compareVersionA)}&versionB=${encodeURIComponent(compareVersionB)}`
+      );
+      setCompareResult(res.data.comparison);
     } catch (e) {
       setErr(extractErrorMessage(e));
-    } finally {
-      setSavingRule(false);
     }
   };
 
@@ -759,6 +896,15 @@ export const AuditBackupPage: React.FC = () => {
                         Approve Rule
                       </button>
                     )}
+                    {rv.approvalStatus === 'in_review' && (
+                      <button
+                        onClick={() => runRuleWorkflowAction(rv, 'reject')}
+                        disabled={savingRule}
+                        className="px-2 py-1 rounded bg-rose-100 hover:bg-rose-200 text-rose-800 text-[11px] font-semibold"
+                      >
+                        Reject
+                      </button>
+                    )}
                     {rv.approvalStatus === 'approved' && (
                       <button
                         onClick={() => runRuleWorkflowAction(rv, 'activate')}
@@ -768,28 +914,23 @@ export const AuditBackupPage: React.FC = () => {
                         Activate Rule Version
                       </button>
                     )}
+                    {(rv.approvalStatus === 'archived' || rv.approvalStatus === 'rejected') && (
+                      <button
+                        onClick={() => restoreVersionAsDraft(rv)}
+                        disabled={savingRule}
+                        className="px-2 py-1 rounded bg-white border border-slate-300 hover:bg-slate-100 text-navy-900 text-[11px] font-semibold"
+                      >
+                        Restore as New Draft
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
             </div>
 
-            {/* Metadata + JSON Editor */}
+            {/* Metadata + Version Compare + Change History Controls */}
             <div className="border-t border-slate-200 pt-3 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-navy-900 flex items-center gap-1.5">
-                  <FileCode2 className="w-4 h-4 text-teal-600" />
-                  {showNewDraftForm
-                    ? 'Create New Draft Tax Rule Version'
-                    : `Rule Payload Editor (${selectedRule?.version || ''})`}
-                </span>
-                {jsonSyntaxError ? (
-                  <span className="text-[11px] font-semibold text-rose-700">JSON Error: {jsonSyntaxError}</span>
-                ) : (
-                  <span className="text-[11px] font-semibold text-teal-700">Valid JSON Syntax</span>
-                )}
-              </div>
-
-              {(showNewDraftForm || (selectedRule && !selectedRule.isActive && selectedRule.approvalStatus !== 'archived')) && (
+              {(showNewDraftForm || (selectedRule && selectedRule.approvalStatus !== 'active' && selectedRule.approvalStatus !== 'archived')) && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                   {showNewDraftForm && (
                     <input
@@ -823,50 +964,166 @@ export const AuditBackupPage: React.FC = () => {
                 </div>
               )}
 
-              <textarea
+              <TaxRuleJsonEditor
+                selectedVersionLabel={showNewDraftForm ? draftVersionCode || 'New Draft' : selectedRule?.version || 'None'}
+                selectedStatus={showNewDraftForm ? 'draft' : selectedRule?.approvalStatus || 'draft'}
+                isLockedHistorical={Boolean(
+                  !showNewDraftForm && (selectedRule?.approvalStatus === 'active' || selectedRule?.approvalStatus === 'archived')
+                )}
                 value={ruleJsonText}
-                onChange={(e) => handleJsonEditorChange(e.target.value)}
-                readOnly={!showNewDraftForm && Boolean(selectedRule?.approvalStatus === 'active' || selectedRule?.approvalStatus === 'archived')}
-                rows={10}
-                spellCheck={false}
-                className={`w-full font-mono text-[11px] p-3 rounded-lg border focus:outline-none ${
-                  jsonSyntaxError
-                    ? 'border-rose-400 bg-rose-50/40'
-                    : 'border-slate-200 bg-slate-50 focus:border-teal-600'
-                }`}
+                savedValue={savedRuleJsonText}
+                onChange={handleJsonEditorChange}
+                onValidateServer={validateOnServer}
+                onSaveDraftClick={openSaveDraftPreview}
+                saving={savingRule}
+                validatingServer={validatingServer}
+                serverWarnings={serverRuleWarnings}
+                serverErrors={serverRuleErrors}
               />
 
-              <div className="flex justify-end gap-2">
-                {showNewDraftForm ? (
-                  <>
-                    <button
-                      onClick={() => setShowNewDraftForm(false)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600"
-                    >
+              {/* Save Draft Preview Diff Confirmation */}
+              {savePreviewDiffs !== null && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <strong className="text-amber-900">
+                      Preview Draft Changes ({showNewDraftForm ? `New Draft: ${draftVersionCode}` : selectedRule?.version})
+                    </strong>
+                    <button onClick={() => setSavePreviewDiffs(null)} className="text-slate-600 underline text-[11px]">
                       Cancel
                     </button>
+                  </div>
+                  {savePreviewDiffs.length === 0 ? (
+                    <p className="text-slate-600">No payload field values differ from baseline version; metadata/version will be saved.</p>
+                  ) : (
+                    <div className="max-h-36 overflow-y-auto bg-white border border-amber-200 rounded p-2 space-y-1 font-mono text-[11px]">
+                      {savePreviewDiffs.map((d) => (
+                        <div key={d.path}>
+                          <span className="font-semibold text-navy-900">{d.path}:</span>{' '}
+                          <span className="text-rose-700 line-through">{JSON.stringify(d.previousValue)}</span> →{' '}
+                          <span className="text-teal-700 font-semibold">{JSON.stringify(d.newValue)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={draftVersionCode}
+                      onChange={(e) => setDraftVersionCode(e.target.value)}
+                      disabled={!showNewDraftForm}
+                      placeholder="Draft version code"
+                      className="rounded border border-slate-300 px-2.5 py-1.5 bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={draftChangeSummary}
+                      onChange={(e) => setDraftChangeSummary(e.target.value)}
+                      placeholder="Change summary for audit trail"
+                      className="rounded border border-slate-300 px-2.5 py-1.5 bg-white"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
                     <button
-                      onClick={createDraftRule}
-                      disabled={Boolean(jsonSyntaxError) || savingRule}
-                      className="px-3 py-1.5 rounded-lg bg-navy-900 hover:bg-navy-800 disabled:opacity-50 text-white text-xs font-semibold"
+                      onClick={confirmAndSaveDraft}
+                      disabled={savingRule}
+                      className="px-3 py-1.5 rounded bg-navy-900 hover:bg-navy-800 text-white font-semibold"
                     >
-                      Save New Draft (Unactivated)
+                      {savingRule ? 'Saving Draft...' : 'Confirm & Save Draft to Supabase'}
                     </button>
-                  </>
-                ) : (
-                  selectedRule &&
-                  selectedRule.approvalStatus !== 'active' &&
-                  selectedRule.approvalStatus !== 'archived' && (
-                    <button
-                      onClick={saveDraftEdits}
-                      disabled={Boolean(jsonSyntaxError) || savingRule}
-                      className="px-3 py-1.5 rounded-lg bg-navy-900 hover:bg-navy-800 disabled:opacity-50 text-white text-xs font-semibold"
-                    >
-                      Save Draft Changes
-                    </button>
-                  )
-                )}
+                  </div>
+                </div>
+              )}
+
+              {/* Version Compare & Change History Tools */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <GitCompare className="w-3.5 h-3.5 text-teal-600" />
+                  <select
+                    value={compareVersionA}
+                    onChange={(e) => setCompareVersionA(e.target.value)}
+                    className="rounded border border-slate-300 px-2 py-1 text-[11px] bg-white"
+                  >
+                    {ruleVersions.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.version}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-slate-400">vs</span>
+                  <select
+                    value={compareVersionB}
+                    onChange={(e) => setCompareVersionB(e.target.value)}
+                    className="rounded border border-slate-300 px-2 py-1 text-[11px] bg-white"
+                  >
+                    {ruleVersions.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.version}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={compareSelectedVersions}
+                    className="px-2.5 py-1 rounded bg-white border border-slate-300 hover:bg-slate-50 text-[11px] font-semibold text-navy-900"
+                  >
+                    Compare Versions
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowRuleHistory((s) => !s)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-slate-300 hover:bg-slate-50 text-[11px] font-semibold text-slate-700"
+                >
+                  <History className="w-3 h-3" />
+                  {showRuleHistory ? 'Hide Rule History' : 'View Change History'}
+                </button>
               </div>
+
+              {compareResult && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-navy-900">
+                      Diff: {compareResult.versionA.version} → {compareResult.versionB.version} ({compareResult.diffs.length} differences)
+                    </span>
+                    <button onClick={() => setCompareResult(null)} className="text-[11px] text-slate-500 underline">
+                      Close
+                    </button>
+                  </div>
+                  {compareResult.diffs.length === 0 ? (
+                    <p className="text-slate-500 text-[11px]">No rule payload differences between these two versions.</p>
+                  ) : (
+                    <div className="max-h-36 overflow-y-auto space-y-1 font-mono text-[11px]">
+                      {compareResult.diffs.map((d) => (
+                        <div key={d.path}>
+                          <span className="font-semibold">{d.path}:</span>{' '}
+                          <span className="text-rose-700">{JSON.stringify(d.previousValue)}</span> →{' '}
+                          <span className="text-teal-700">{JSON.stringify(d.newValue)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {showRuleHistory && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5 max-h-40 overflow-y-auto">
+                  <strong className="text-navy-900 block">Tax Rule Change Audit History</strong>
+                  {logs.filter((l) => l.module === 'tax-rules').length === 0 ? (
+                    <p className="text-slate-500 text-[11px]">No tax rule modifications recorded yet.</p>
+                  ) : (
+                    logs
+                      .filter((l) => l.module === 'tax-rules')
+                      .slice(0, 15)
+                      .map((l) => (
+                        <div key={l._id} className="text-[11px] bg-white p-2 rounded border border-slate-200">
+                          <span className="font-semibold text-teal-700">{l.action}</span> • {l.actorEmail} •{' '}
+                          <span className="text-slate-400">{new Date(l.createdAt).toLocaleString()}</span>
+                        </div>
+                      ))
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </Card>

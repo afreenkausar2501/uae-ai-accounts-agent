@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { AuditBackupPage } from '../pages/AuditBackupPage';
+import { inspectJsonSyntaxAndRules } from '../components/TaxRuleJsonEditor';
 import { api } from '../services/api';
 
 vi.mock('../services/api', () => ({
@@ -14,18 +15,55 @@ vi.mock('../services/api', () => ({
   extractErrorMessage: (e: unknown) => (e instanceof Error ? e.message : 'Error'),
 }));
 
+const fullValidPayload = {
+  currency: 'AED',
+  applicableEntityCategories: ['UAE Mainland Juridical Persons (LLC, PJSC, PSC, Civil Company)'],
+  vat: {
+    standardRate: 0.05,
+    zeroRate: 0,
+    mandatoryRegistrationThresholdAED: 375000,
+    voluntaryRegistrationThresholdAED: 187500,
+    deregistrationMandatoryThresholdAED: 187500,
+    deregistrationVoluntaryThresholdAED: 375000,
+    minMonthsBeforeVoluntaryDeregistration: 12,
+    trnPattern: '^100\\d{12}$',
+    filingFrequencyDaysAfterPeriodEnd: 28,
+    filingRequirements: 'VAT 201 Return due within 28 days.',
+    penalties: {
+      lateRegistrationAED: 10000,
+      lateFilingFirstAED: 1000,
+      lateFilingRepeatWithin24MonthsAED: 2000,
+      lateDeregistrationMonthlyAED: 1000,
+      lateDeregistrationMaxAED: 10000,
+    },
+  },
+  corporateTax: {
+    standardRatePercent: 9,
+    zeroRateThresholdAED: 375000,
+    smallBusinessReliefRevenueThresholdAED: 3000000,
+    smallBusinessReliefEligibleUntil: '2026-12-31',
+    entertainmentDeductiblePercent: 50,
+    filingDeadlineMonthsAfterPeriodEnd: 9,
+    filingRequirements: 'Corporate Tax return due within 9 months.',
+    nonDeductibleCategories: ['fines_and_penalties'],
+    penalties: {
+      lateRegistrationAED: 10000,
+      lateFilingMonthlyFirst12MonthsAED: 500,
+      lateFilingMonthlyFromMonth13AED: 1000,
+      latePaymentAnnualPercent: 14,
+    },
+  },
+};
+
 const mockRule = {
   id: 'rule-2025',
   version: 'UAE-TAX-2025.1',
+  parentVersion: 'UAE-TAX-2024.1',
+  restoredFromId: null,
   effectiveFrom: '2025-01-01',
   effectiveUntil: null,
   currency: 'AED',
-  rulesPayload: {
-    currency: 'AED',
-    applicableEntityCategories: ['UAE Mainland LLC'],
-    vat: { standardRate: 0.05 },
-    corporateTax: { standardRatePercent: 9 },
-  },
+  rulesPayload: fullValidPayload,
   officialSourceReference: 'UAE Federal Decree-Law No. 8 of 2017 & Decree-Law No. 47 of 2022',
   approvalStatus: 'active',
   isActive: true,
@@ -38,7 +76,7 @@ const mockRule = {
   updatedAt: '2025-01-01T00:00:00Z',
 };
 
-describe('AuditBackupPage', () => {
+describe('AuditBackupPage & Rule Payload Editor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     (api.get as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
@@ -93,47 +131,84 @@ describe('AuditBackupPage', () => {
     });
   });
 
-  it('displays verified Supabase PostgreSQL & Storage status, creates a backup, and validates tax rule JSON syntax', async () => {
-    (api.post as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
-      data: {
-        backup: {
-          id: 'bkp-new',
-          backupCode: 'BKP-20261216-ABC123',
-          fileName: 'uae-accounts-supabase-backup-test.json',
-          sizeBytes: 4096,
-          checksumSha256: 'a'.repeat(64),
-          backupStatus: 'completed',
-          databaseProvider: 'supabase-postgresql',
-          storageProvider: 'supabase-storage',
-          storageBucket: 'database-backups',
-          storagePath: 'backups/uae-accounts-supabase-backup-test.json',
-          backupVersion: '2.0',
-          collectionsExported: 32,
-          totalRows: 12,
-          tableCounts: {},
-          createdByEmail: 'admin@uaeaccounts.ae',
-          createdAt: '2026-12-16T06:10:00Z',
-        },
-      },
+  it('detects invalid JSON line/column, double-escaped trnPattern, and empty payloads accurately', () => {
+    const emptyCheck = inspectJsonSyntaxAndRules('   ');
+    expect(emptyCheck.syntaxValid).toBe(false);
+    expect(emptyCheck.syntaxError?.line).toBe(1);
+
+    const syntaxErrCheck = inspectJsonSyntaxAndRules('{\n  "currency": "AED",\n  "vat": \n}');
+    expect(syntaxErrCheck.syntaxValid).toBe(false);
+    expect(syntaxErrCheck.syntaxError?.line).toBeGreaterThanOrEqual(1);
+    expect(syntaxErrCheck.syntaxError?.column).toBeGreaterThanOrEqual(1);
+
+    const doubleEscaped = {
+      ...fullValidPayload,
+      vat: { ...fullValidPayload.vat, trnPattern: '^100\\\\d{12}$' },
+    };
+    const escCheck = inspectJsonSyntaxAndRules(JSON.stringify(doubleEscaped, null, 2));
+    expect(escCheck.syntaxValid).toBe(true);
+    expect(escCheck.businessValid).toBe(false);
+    expect(escCheck.businessErrors.some((e) => e.includes('trnPattern'))).toBe(true);
+  });
+
+  it('renders CodeMirror Rule Payload Editor, formats/minifies JSON, validates on server, and saves new draft with preview', async () => {
+    (api.post as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
+      if (url === '/system/tax-rules/validate-payload') {
+        return {
+          data: {
+            validation: {
+              schemaValid: true,
+              businessValid: true,
+              schemaErrors: [],
+              businessErrors: [],
+              businessWarnings: [],
+            },
+            diffs: [],
+          },
+        };
+      }
+      if (url === '/system/tax-rules') {
+        return {
+          data: {
+            ruleVersion: { ...mockRule, id: 'rule-new-draft', version: 'UAE-TAX-2026.draft', approvalStatus: 'draft', isActive: false },
+          },
+        };
+      }
+      return { data: {} };
     });
 
     render(<AuditBackupPage />);
 
-    expect(await screen.findByText(/Primary Database: Supabase PostgreSQL/i)).toBeTruthy();
-    expect(screen.getByText(/Backup Storage: Supabase Storage/i)).toBeTruthy();
-    expect(screen.getAllByText(/database-backups/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/CREATE_DATABASE_BACKUP/i)).toBeTruthy();
+    expect(await screen.findByText(/Rule Payload Editor \(UAE-TAX-2025\.1\)/i)).toBeTruthy();
+    expect(screen.getByTestId('tax-rule-codemirror-container')).toBeTruthy();
+    expect(screen.getByText(/Valid JSON/i)).toBeTruthy();
+    expect(screen.getByText(/Schema & Rules Verified/i)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Create Database Backup Now/i }));
+    // Format, Minify, Reset, Dark theme, Expand, Validate JSON buttons work cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Minify JSON/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Format JSON/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Toggle editor theme/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Validate JSON/i }));
+
     await waitFor(() => {
-      expect(api.post).toHaveBeenCalledWith('/system/backups');
+      expect(api.post).toHaveBeenCalledWith(
+        '/system/tax-rules/validate-payload',
+        expect.objectContaining({ compareAgainstVersionId: 'rule-2025' })
+      );
     });
 
-    // Open New Draft Tax Rule editor & test real-time JSON validation
-    fireEvent.click(screen.getByRole('button', { name: /New Draft Version/i }));
-    const textareas = document.querySelectorAll('textarea');
-    expect(textareas.length).toBe(1);
-    fireEvent.change(textareas[0], { target: { value: '{ invalid json' } });
-    expect(await screen.findByText(/JSON Error:/i)).toBeTruthy();
+    // Save as New Draft opens change preview modal & confirms save to Supabase
+    fireEvent.click(screen.getByRole('button', { name: /Save as New Draft/i }));
+    expect(await screen.findByText(/Preview Draft Changes/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm & Save Draft to Supabase/i }));
+    await waitFor(() => {
+      expect(api.post).toHaveBeenCalledWith(
+        '/system/tax-rules',
+        expect.objectContaining({
+          parentVersion: 'UAE-TAX-2025.1',
+        })
+      );
+    });
   });
 });

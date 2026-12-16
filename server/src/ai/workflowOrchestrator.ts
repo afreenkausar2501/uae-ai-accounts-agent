@@ -2,11 +2,10 @@ import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, mapCompany } from '../db/mappers';
 import {
   calculateCorporateTax,
-  CURRENT_TAX_RULE_VERSION,
   evaluateVATEligibility,
-  getTaxRules,
   validateUAETRN,
 } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { ExtractedDocumentResult } from '../document-processing/documentExtractor';
 import { storeFileReference } from '../services/storageService';
 import { computeExpiryStatus } from '../modules/expiryDocuments';
@@ -394,6 +393,9 @@ export async function orchestrateAutomatedWorkflow(params: {
     };
   }
 
+  // Resolve the currently approved & active UAE tax rule version from Supabase (never unapproved drafts)
+  const activeRule = await resolveApprovedTaxRules();
+
   // 3. Execute planned modules for resolved company
   let activeCompany: Record<string, any> = companyRow;
   for (const mod of modulesToRun) {
@@ -667,7 +669,8 @@ export async function orchestrateAutomatedWorkflow(params: {
         }
       } else if (mod === 'invoice-creation') {
         const amt = params.files.flatMap((f) => f.extracted.detectedFields.amountsAED)[0] || 1000;
-        const vat = Number((amt * 0.05).toFixed(2));
+        const vatPercent = Number((activeRule.vat.standardRate * 100).toFixed(2));
+        const vat = Number((amt * activeRule.vat.standardRate).toFixed(2));
         const grand = Number((amt + vat).toFixed(2));
         const invNum = generateCode('INV');
         const today = new Date().toISOString().slice(0, 10);
@@ -690,7 +693,7 @@ export async function orchestrateAutomatedWorkflow(params: {
             taxable_amount_aed: amt,
             vat_total_aed: vat,
             grand_total_aed: grand,
-            rule_version: CURRENT_TAX_RULE_VERSION,
+            rule_version: activeRule.version,
             status: 'pending_approval',
             notes: `AI Drafted from instruction: ${params.instruction}`,
             history: [{ status: 'pending_approval', changedBy: `AI Agent (${params.admin.email})`, changedAt: new Date().toISOString() }],
@@ -706,7 +709,7 @@ export async function orchestrateAutomatedWorkflow(params: {
           quantity: 1,
           unit_price_aed: amt,
           discount_aed: 0,
-          vat_rate: 5,
+          vat_rate: vatPercent,
           taxable_amount_aed: amt,
           vat_amount_aed: vat,
           line_total_aed: grand,
@@ -724,14 +727,14 @@ export async function orchestrateAutomatedWorkflow(params: {
           supplierAddress: activeCompany.address,
           customerName: 'Client (Review Required)',
           customerAddress: 'UAE',
-          items: [{ description: 'Professional Services (AI Draft)', quantity: 1, unitPriceAED: amt, discountAED: 0, vatRate: 5, taxableAmountAED: amt, vatAmountAED: vat, lineTotalAED: grand }],
+          items: [{ description: 'Professional Services (AI Draft)', quantity: 1, unitPriceAED: amt, discountAED: 0, vatRate: vatPercent, taxableAmountAED: amt, vatAmountAED: vat, lineTotalAED: grand }],
           subtotalAED: amt,
           discountTotalAED: 0,
           taxableAmountAED: amt,
           vatTotalAED: vat,
           grandTotalAED: grand,
           currency: 'AED',
-          ruleVersion: CURRENT_TAX_RULE_VERSION,
+          ruleVersion: activeRule.version,
           status: 'pending_approval',
         });
         await supabase.from('invoices').update({ pdf_document_id: pdf.id }).eq('id', invRow.id);
@@ -744,7 +747,7 @@ export async function orchestrateAutomatedWorkflow(params: {
           entityId: invRow.id,
           actionType: 'APPROVE_TAX_INVOICE',
           title: `AI Draft Invoice ${invNum}`,
-          summary: `Total: ${grand.toFixed(2)} AED (incl. 5% VAT). Requires Admin approval before issue.`,
+          summary: `Total: ${grand.toFixed(2)} AED (incl. ${vatPercent}% VAT • ${activeRule.version}). Requires Admin approval before issue.`,
           requestedBy: `AI Agent (${params.admin.email})`,
         });
         approvalsCreated.push({ id: app.id, title: app.title, module: 'invoice-creation', status: app.status });
@@ -757,7 +760,11 @@ export async function orchestrateAutomatedWorkflow(params: {
           .eq('type', 'income')
           .is('deleted_at', null);
         const turnover = (finRows || []).reduce((s, r) => s + Number(r.amount_aed || 0), 0);
-        const elig = evaluateVATEligibility({ trailing12MonthsTaxableTurnoverAED: turnover, expectedNext30DaysTaxableTurnoverAED: 0 });
+        const elig = evaluateVATEligibility({
+          trailing12MonthsTaxableTurnoverAED: turnover,
+          expectedNext30DaysTaxableTurnoverAED: 0,
+          ruleVersion: activeRule.version,
+        });
         computedFigures.vatEligibility = elig;
 
         if (mod === 'vat-declaration') {
@@ -822,7 +829,7 @@ export async function orchestrateAutomatedWorkflow(params: {
                 authorizedSignatory: params.admin.name,
                 iban: mergedFields.iban,
               },
-              rule_version: CURRENT_TAX_RULE_VERSION,
+              rule_version: activeRule.version,
               status: 'pending_approval',
             })
             .select('*')
@@ -862,7 +869,7 @@ export async function orchestrateAutomatedWorkflow(params: {
             period_start: '2026-01-01',
             period_end: '2026-03-31',
             due_date: '2026-04-28',
-            rule_version: CURRENT_TAX_RULE_VERSION,
+            rule_version: activeRule.version,
             return_data: {
               standardRatedSalesAED: sales,
               declaredOutputVatAED: outVat,
@@ -923,6 +930,7 @@ export async function orchestrateAutomatedWorkflow(params: {
             annualRevenueAED: income,
             nonDeductibleAddBacksAED: nonDed,
             taxPeriodEnd: new Date().toISOString().slice(0, 10),
+            ruleVersion: activeRule.version,
           });
           computedFigures.corporateTax = ct;
           const revNum = generateCode('CTF');
@@ -989,7 +997,7 @@ export async function orchestrateAutomatedWorkflow(params: {
               annual_revenue_aed: income,
               business_activity: activeCompany.business_activity || 'UAE Commercial Operations',
               authorized_signatory: params.admin.name,
-              rule_version: CURRENT_TAX_RULE_VERSION,
+              rule_version: activeRule.version,
               status: 'pending_approval',
             })
             .select('*')
@@ -1120,7 +1128,7 @@ export async function orchestrateAutomatedWorkflow(params: {
       } else if (mod === 'deregistration' || mod === 'deregistration-declaration') {
         const taxType = params.instruction.toLowerCase().includes('corporate') || params.instruction.toLowerCase().includes('ct') ? 'CorporateTax' : 'VAT';
         if (mod === 'deregistration') {
-          const rules = getTaxRules(CURRENT_TAX_RULE_VERSION);
+          const rules = activeRule;
           const caseNum = generateCode('DER');
           const { data: deregRow } = await supabase
             .from('deregistrations')

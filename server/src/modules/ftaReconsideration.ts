@@ -10,6 +10,7 @@ import { generateCode } from '../utils/idGenerator';
 import { callConfiguredLLM, getAIStatus } from '../ai/llmProvider';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 
 const router = createAsyncRouter();
 
@@ -75,10 +76,11 @@ router.post('/', validateBody(letterSchema), async (req: AuthRequest, res: Respo
   if (!company) throw new AppError('Company not found', 404);
 
   const aiStatus = getAIStatus();
+  const approvedRules = await resolveApprovedTaxRules({ asOfDate: data.ftaDecisionDate.slice(0, 10) });
   let generatedByAI = false;
   let aiProviderUsed = 'template_fallback';
 
-  let draftContent = `To: Federal Tax Authority (FTA) - United Arab Emirates\nDate: ${new Date().toISOString().slice(0, 10)}\nSubject: Request for Tax Reconsideration — Decision Ref: ${data.ftaDecisionReference}\n\nTaxpayer Name: ${company.name}\nTRN: ${company.trn || 'N/A'}\nTrade License Number: ${company.trade_license_number}\nTax Type: ${data.taxType}\nAssessment / Reference: ${data.assessmentNumber || 'N/A'}\nPenalty / Disputed Amount: ${data.penaltyAmountAED.toFixed(2)} AED\nDecision Date: ${data.ftaDecisionDate}\n\nDear Honorable Committee,\n\nPursuant to Article 27 of UAE Federal Decree-Law No. 28 of 2022 on Tax Procedures (and applicable tax legislation), we respectfully submit this Request for Reconsideration regarding FTA Decision Reference ${data.ftaDecisionReference}.\n\nGrounds & Reason for Reconsideration:\n${data.reasonForReconsideration}\n\n${data.legalGroundsSummary ? `Supporting Legal & Factual Basis:\n${data.legalGroundsSummary}\n\n` : ''}In light of the supporting documentation attached hereto, we kindly request the Federal Tax Authority to reconsider and waive/adjust the assessed penalty of ${data.penaltyAmountAED.toFixed(2)} AED.\n\nRespectfully submitted for Administrator review and authorized signature,\n${company.name}`;
+  let draftContent = `To: Federal Tax Authority (FTA) - United Arab Emirates\nDate: ${new Date().toISOString().slice(0, 10)}\nSubject: Request for Tax Reconsideration — Decision Ref: ${data.ftaDecisionReference}\n\nTaxpayer Name: ${company.name}\nTRN: ${company.trn || 'N/A'}\nTrade License Number: ${company.trade_license_number}\nTax Type: ${data.taxType}\nAssessment / Reference: ${data.assessmentNumber || 'N/A'}\nPenalty / Disputed Amount: ${data.penaltyAmountAED.toFixed(2)} AED\nDecision Date: ${data.ftaDecisionDate}\nApplicable Rule Version: ${approvedRules.version} (${approvedRules.officialSourceReference})\n\nDear Honorable Committee,\n\nPursuant to Article 27 of UAE Federal Decree-Law No. 28 of 2022 on Tax Procedures (and applicable tax legislation), we respectfully submit this Request for Reconsideration regarding FTA Decision Reference ${data.ftaDecisionReference}.\n\nGrounds & Reason for Reconsideration:\n${data.reasonForReconsideration}\n\n${data.legalGroundsSummary ? `Supporting Legal & Factual Basis:\n${data.legalGroundsSummary}\n\n` : ''}In light of the supporting documentation attached hereto, we kindly request the Federal Tax Authority to reconsider and waive/adjust the assessed penalty of ${data.penaltyAmountAED.toFixed(2)} AED.\n\nRespectfully submitted for Administrator review and authorized signature,\n${company.name}`;
 
   if (aiStatus.configured) {
     const llm = await callConfiguredLLM({

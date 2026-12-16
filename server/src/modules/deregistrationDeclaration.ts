@@ -9,6 +9,7 @@ import { assertNoDbError, toCompanyRef } from '../db/mappers';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 
 const router = createAsyncRouter();
 
@@ -75,8 +76,13 @@ router.post('/', validateBody(deregDeclSchema), async (req: AuthRequest, res: Re
 
   const docsLen = docCount || 0;
   const supportingDocumentsVerified = docsLen > 0;
+  const approvedRules = await resolveApprovedTaxRules({ asOfDate: data.effectiveDate.slice(0, 10) });
+  const thresholdSummary =
+    data.taxType === 'VAT'
+      ? `VAT Deregistration Thresholds (${approvedRules.version}): Mandatory < ${approvedRules.vat.deregistrationMandatoryThresholdAED.toLocaleString()} AED, Voluntary < ${approvedRules.vat.deregistrationVoluntaryThresholdAED.toLocaleString()} AED`
+      : `Corporate Tax Final Return & Clearance under ${approvedRules.version} (${approvedRules.corporateTax.filingDeadlineMonthsAfterPeriodEnd} months filing rule)`;
 
-  const declarationContent = `OFFICIAL DECLARATION FOR UAE ${data.taxType.toUpperCase()} DEREGISTRATION\n\nCompany Name: ${company.name}\nTRN / Tax ID: ${data.taxType === 'VAT' ? company.trn || 'N/A' : company.corporate_tax_trn || 'N/A'}\nTrade License Number: ${company.trade_license_number}\nEffective Deregistration Date: ${data.effectiveDate}\nReason for Deregistration: ${data.reason}\n\nFinal Financial Position (AED):\n- Final Taxable Turnover: ${data.finalTaxableTurnoverAED.toFixed(2)} AED\n- Final Business Assets Value: ${data.finalAssetsValueAED.toFixed(2)} AED\n- Final Outstanding Liabilities: ${data.finalLiabilitiesAED.toFixed(2)} AED\nSupporting Documents on File: ${docsLen} (${supportingDocumentsVerified ? 'Verified presence' : 'Pending upload'})\n\nWe declare that the particulars provided above are true and complete to the best of our knowledge, subject to formal Administrator approval prior to finalization.`;
+  const declarationContent = `OFFICIAL DECLARATION FOR UAE ${data.taxType.toUpperCase()} DEREGISTRATION\n\nCompany Name: ${company.name}\nTRN / Tax ID: ${data.taxType === 'VAT' ? company.trn || 'N/A' : company.corporate_tax_trn || 'N/A'}\nTrade License Number: ${company.trade_license_number}\nEffective Deregistration Date: ${data.effectiveDate}\nApplicable Rule Reference: ${thresholdSummary}\nReason for Deregistration: ${data.reason}\n\nFinal Financial Position (AED):\n- Final Taxable Turnover: ${data.finalTaxableTurnoverAED.toFixed(2)} AED\n- Final Business Assets Value: ${data.finalAssetsValueAED.toFixed(2)} AED\n- Final Outstanding Liabilities: ${data.finalLiabilitiesAED.toFixed(2)} AED\nSupporting Documents on File: ${docsLen} (${supportingDocumentsVerified ? 'Verified presence' : 'Pending upload'})\n\nWe declare that the particulars provided above are true and complete to the best of our knowledge, subject to formal Administrator approval prior to finalization.`;
 
   const { data: inserted, error } = await supabase
     .from('deregistration_declarations')

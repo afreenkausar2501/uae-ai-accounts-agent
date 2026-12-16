@@ -7,6 +7,7 @@ import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, mapCompany, mapFinancialRecord } from '../db/mappers';
 import { validateUAETRN } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { recordAudit } from '../services/auditService';
 import { callConfiguredLLM, getAIStatus } from '../ai/llmProvider';
@@ -58,10 +59,11 @@ router.post('/verify/:companyId', async (req: AuthRequest, res: Response) => {
   const sameTrnCompanies = sameTrnRes.data || [];
   const sameLicenseCompanies = sameLicRes.data || [];
 
+  const approvedRules = await resolveApprovedTaxRules();
   const issues: Array<{ severity: 'high' | 'medium' | 'low'; category: string; message: string }> = [];
 
   if (company.vatRegistered || company.trn) {
-    const trnCheck = validateUAETRN(company.trn);
+    const trnCheck = validateUAETRN(company.trn, approvedRules.version);
     if (!trnCheck.valid) {
       issues.push({ severity: 'high', category: 'TRN_VALIDATION', message: trnCheck.reason || 'Invalid UAE TRN' });
     }

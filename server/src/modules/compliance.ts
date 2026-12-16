@@ -8,6 +8,7 @@ import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 
 const router = createAsyncRouter();
 
@@ -120,6 +121,7 @@ router.post('/records', validateBody(createComplianceSchema), async (req: AuthRe
     ? new Date(company.trade_license_expiry).toISOString().slice(0, 10)
     : undefined;
 
+  const approvedRules = await resolveApprovedTaxRules();
   const checklist = [
     {
       item: 'Verify Trade License Validity & Renewal',
@@ -128,13 +130,13 @@ router.post('/records', validateBody(createComplianceSchema), async (req: AuthRe
       dueDate: data.tradeLicenseRenewalDate || fallbackLicenseDate,
     },
     {
-      item: 'Reconcile Sales & Purchase Ledgers for VAT Return',
+      item: `Reconcile Sales & Purchase Ledgers for VAT Return (Due ${approvedRules.vat.filingFrequencyDaysAfterPeriodEnd}d post-period • ${approvedRules.version})`,
       category: 'VAT',
       completed: data.vatComplianceStatus === 'compliant',
       dueDate: data.nextVatFilingDate || undefined,
     },
     {
-      item: 'Prepare Corporate Tax Trial Balance & Adjustments',
+      item: `Prepare Corporate Tax Trial Balance & Adjustments (Due ${approvedRules.corporateTax.filingDeadlineMonthsAfterPeriodEnd}mo post-FY • ${approvedRules.version})`,
       category: 'CT',
       completed: data.ctComplianceStatus === 'compliant',
       dueDate: data.nextCtFilingDate || undefined,

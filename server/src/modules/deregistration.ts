@@ -6,7 +6,7 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION, getTaxRules } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
 
@@ -68,7 +68,7 @@ router.post('/', validateBody(deregSchema), async (req: AuthRequest, res: Respon
   const { data: company } = await supabase.from('companies').select('id').eq('id', data.companyId).is('deleted_at', null).maybeSingle();
   if (!company) throw new AppError('Company not found', 404);
 
-  const rules = getTaxRules(CURRENT_TAX_RULE_VERSION);
+  const rules = await resolveApprovedTaxRules({ asOfDate: data.cessationOrThresholdDate.slice(0, 10) });
   const { data: docsData } = await supabase
     .from('company_documents')
     .select('id, document_type')

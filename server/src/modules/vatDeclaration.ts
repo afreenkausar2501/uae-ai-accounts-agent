@@ -6,7 +6,8 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION, evaluateVATEligibility } from '../config/uaeTaxRules';
+import { evaluateVATEligibility } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -100,10 +101,11 @@ router.post('/', validateBody(declarationSchema), async (req: AuthRequest, res: 
       ? data.trailing12MonthsTaxableTurnoverAED
       : Number(computedTurnover.toFixed(2));
 
+  const approvedRules = await resolveApprovedTaxRules();
   const eligibility = evaluateVATEligibility({
     trailing12MonthsTaxableTurnoverAED: trailingTurnover,
     expectedNext30DaysTaxableTurnoverAED: data.expectedNext30DaysTaxableTurnoverAED,
-    ruleVersion: CURRENT_TAX_RULE_VERSION,
+    ruleVersion: approvedRules.version,
   });
 
   const requiredTypes = [

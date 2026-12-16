@@ -6,7 +6,8 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { calculateCorporateTax, CURRENT_TAX_RULE_VERSION, getTaxRules } from '../config/uaeTaxRules';
+import { calculateCorporateTax } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -100,7 +101,7 @@ router.post('/', validateBody(ctFilingSchema), async (req: AuthRequest, res: Res
 
   const startStr = data.periodStart.slice(0, 10);
   const endStr = data.periodEnd.slice(0, 10);
-  const rules = getTaxRules(CURRENT_TAX_RULE_VERSION);
+  const rules = await resolveApprovedTaxRules({ asOfDate: endStr });
   const filingDeadline = new Date(endStr);
   filingDeadline.setMonth(filingDeadline.getMonth() + rules.corporateTax.filingDeadlineMonthsAfterPeriodEnd);
 
@@ -173,7 +174,7 @@ router.post('/', validateBody(ctFilingSchema), async (req: AuthRequest, res: Res
       small_business_relief_applied: ctCalc.smallBusinessReliefApplied,
       tax_adjustments: data.taxAdjustments,
       missing_documents: missingDocuments,
-      ai_review_notes: `Rule ${ctCalc.ruleVersion}: 0% on first ${rules.corporateTax.zeroRateThresholdAED.toLocaleString()} AED, 9% above. Effective rate: ${ctCalc.effectiveTaxRatePercent}%.`,
+      ai_review_notes: `Rule ${ctCalc.ruleVersion}: 0% on first ${rules.corporateTax.zeroRateThresholdAED.toLocaleString()} AED, ${rules.corporateTax.standardRatePercent}% above. Effective rate: ${ctCalc.effectiveTaxRatePercent}%.`,
       status: 'draft',
     })
     .select('*')

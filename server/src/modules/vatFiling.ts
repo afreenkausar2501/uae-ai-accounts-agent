@@ -6,7 +6,7 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION, getTaxRules } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -81,7 +81,7 @@ router.post('/', validateBody(vatFilingSchema), async (req: AuthRequest, res: Re
   const startStr = data.periodStart.slice(0, 10);
   const endStr = data.periodEnd.slice(0, 10);
   const endDate = new Date(endStr);
-  const rules = getTaxRules(CURRENT_TAX_RULE_VERSION);
+  const rules = await resolveApprovedTaxRules({ asOfDate: endStr });
   const dueDate = new Date(endDate.getTime() + rules.vat.filingFrequencyDaysAfterPeriodEnd * 86400000);
 
   const [recRes, invRes] = await Promise.all([
@@ -140,16 +140,17 @@ router.post('/', validateBody(vatFilingSchema), async (req: AuthRequest, res: Re
   checkDiff('declaredInputVatAED', data.declaredInputVatAED, inputVatAED, 'Declared Input VAT differs from ledger Input VAT.');
 
   const potentialErrors: string[] = [];
+  const vatRatePercentLabel = `${Number((rules.vat.standardRate * 100).toFixed(2))}%`;
   const expectedOutput5 = Number((data.standardRatedSalesAED * rules.vat.standardRate).toFixed(2));
   if (Math.abs(expectedOutput5 - data.declaredOutputVatAED) > 1) {
     potentialErrors.push(
-      `Output VAT math warning: 5% of ${data.standardRatedSalesAED.toFixed(2)} AED is ${expectedOutput5.toFixed(2)} AED, but ${data.declaredOutputVatAED.toFixed(2)} AED was declared.`
+      `Output VAT math warning (${rules.version}): ${vatRatePercentLabel} of ${data.standardRatedSalesAED.toFixed(2)} AED is ${expectedOutput5.toFixed(2)} AED, but ${data.declaredOutputVatAED.toFixed(2)} AED was declared.`
     );
   }
   const expectedInput5 = Number((data.standardRatedPurchasesAED * rules.vat.standardRate).toFixed(2));
   if (data.declaredInputVatAED > expectedInput5 + 1) {
     potentialErrors.push(
-      `Input VAT exceeds 5% of standard-rated purchases (${expectedInput5.toFixed(2)} AED). Check for blocked or non-recoverable input VAT.`
+      `Input VAT exceeds ${vatRatePercentLabel} of standard-rated purchases (${expectedInput5.toFixed(2)} AED) under ${rules.version}. Check for blocked or non-recoverable input VAT.`
     );
   }
 

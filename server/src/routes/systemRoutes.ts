@@ -17,12 +17,16 @@ import {
   verifyBackupIntegrity,
 } from '../services/backupService';
 import {
+  compareTaxRuleVersions,
   createTaxRuleDraft,
   createTaxRuleSchema,
+  getModuleTaxRuleBindings,
   listTaxRuleVersions,
+  restoreRuleVersionAsDraft,
   transitionTaxRuleStatus,
   updateTaxRuleDraft,
   updateTaxRuleSchema,
+  validateRulePayloadWithDiff,
   validateTaxCalculationAgainstRule,
 } from '../services/taxRuleService';
 import { recordAudit } from '../services/auditService';
@@ -140,8 +144,36 @@ router.get('/tax-rules', async (_req: AuthRequest, res: Response) => {
   res.json(payload);
 });
 
+router.get('/tax-rules/module-bindings', async (_req: AuthRequest, res: Response) => {
+  const bindings = await getModuleTaxRuleBindings();
+  res.json(bindings);
+});
+
+router.get('/tax-rules/compare', async (req: AuthRequest, res: Response) => {
+  const versionA = typeof req.query.versionA === 'string' ? req.query.versionA : '';
+  const versionB = typeof req.query.versionB === 'string' ? req.query.versionB : '';
+  if (!versionA || !versionB) {
+    throw new AppError('Both versionA and versionB query parameters are required.', 400);
+  }
+  const comparison = await compareTaxRuleVersions(versionA, versionB);
+  res.json({ comparison });
+});
+
+const validatePayloadSchema = z.object({
+  rulesPayload: z.unknown(),
+  compareAgainstVersionId: z.string().optional(),
+  effectiveFrom: z.string().optional(),
+  effectiveUntil: z.string().nullable().optional(),
+  officialSourceReference: z.string().optional(),
+});
+
+router.post('/tax-rules/validate-payload', validateBody(validatePayloadSchema), async (req: AuthRequest, res: Response) => {
+  const result = await validateRulePayloadWithDiff(req.body);
+  res.json(result);
+});
+
 router.post('/tax-rules', validateBody(createTaxRuleSchema), async (req: AuthRequest, res: Response) => {
-  const created = await createTaxRuleDraft(req.admin!, req.body);
+  const { ruleVersion: created, validation } = await createTaxRuleDraft(req.admin!, req.body);
   await recordAudit({
     actorId: req.admin!.id,
     actorEmail: req.admin!.email,
@@ -155,17 +187,19 @@ router.post('/tax-rules', validateBody(createTaxRuleSchema), async (req: AuthReq
     userAgent: req.get('user-agent'),
     newValues: {
       version: created.version,
+      parentVersion: created.parentVersion,
       effectiveFrom: created.effectiveFrom,
       effectiveUntil: created.effectiveUntil,
       approvalStatus: created.approvalStatus,
       officialSourceReference: created.officialSourceReference,
+      rulesPayload: created.rulesPayload,
     },
   });
-  res.status(201).json({ ruleVersion: created });
+  res.status(201).json({ ruleVersion: created, validation });
 });
 
 router.put('/tax-rules/:id', validateBody(updateTaxRuleSchema), async (req: AuthRequest, res: Response) => {
-  const { previous, updated } = await updateTaxRuleDraft(paramId(req), req.body);
+  const { previous, updated, validation } = await updateTaxRuleDraft(paramId(req), req.body);
   await recordAudit({
     actorId: req.admin!.id,
     actorEmail: req.admin!.email,
@@ -190,7 +224,34 @@ router.put('/tax-rules/:id', validateBody(updateTaxRuleSchema), async (req: Auth
       rulesPayload: updated.rulesPayload,
     },
   });
-  res.json({ ruleVersion: updated });
+  res.json({ ruleVersion: updated, validation });
+});
+
+const restoreDraftSchema = z.object({
+  newVersion: z.string().trim().min(4).max(64),
+  changeSummary: z.string().trim().max(500).optional(),
+});
+
+router.post('/tax-rules/:id/restore-draft', validateBody(restoreDraftSchema), async (req: AuthRequest, res: Response) => {
+  const { source, restoredDraft, validation } = await restoreRuleVersionAsDraft(paramId(req), req.admin!, req.body);
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'RESTORE_TAX_RULE_AS_DRAFT',
+    entityType: 'TaxRuleVersion',
+    entityId: restoredDraft.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    previousValues: { sourceVersion: source.version, sourceStatus: source.approvalStatus },
+    newValues: {
+      version: restoredDraft.version,
+      approvalStatus: restoredDraft.approvalStatus,
+      restoredFromId: restoredDraft.restoredFromId,
+    },
+  });
+  res.status(201).json({ ruleVersion: restoredDraft, validation });
 });
 
 router.post('/tax-rules/:id/submit-review', async (req: AuthRequest, res: Response) => {

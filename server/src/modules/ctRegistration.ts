@@ -6,7 +6,7 @@ import { validateBody } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError, toCompanyRef } from '../db/mappers';
-import { CURRENT_TAX_RULE_VERSION } from '../config/uaeTaxRules';
+import { resolveApprovedTaxRules } from '../services/taxRuleService';
 import { generateCode } from '../utils/idGenerator';
 import { generateStructuredPdfDocument } from '../services/pdfGenerator';
 import { createApprovalRequest } from '../approval/approvalService';
@@ -90,7 +90,8 @@ router.post('/', validateBody(ctRegSchema), async (req: AuthRequest, res: Respon
     mandatoryValidationErrors.push('Authorized Signatory Emirates ID / Passport copy not uploaded.');
   }
 
-  const declarationContent = `UAE CORPORATE TAX REGISTRATION DECLARATION\n\nEntity: ${company.name}\nEntity Type: ${data.legalEntityType}\nTrade License: ${company.trade_license_number}\nBusiness Activity: ${data.businessActivity}\nFinancial Year: Month ${data.financialYearStartMonth} to Month ${data.financialYearEndMonth}\nReported Annual Revenue: ${data.annualRevenueAED.toFixed(2)} AED\nAuthorized Signatory: ${data.authorizedSignatory}\n\nPrepared under UAE Federal Decree-Law No. 47 of 2022 (${CURRENT_TAX_RULE_VERSION}). Requires explicit Admin approval before EmaraTax submission.`;
+  const approvedRules = await resolveApprovedTaxRules();
+  const declarationContent = `UAE CORPORATE TAX REGISTRATION DECLARATION\n\nEntity: ${company.name}\nEntity Type: ${data.legalEntityType}\nTrade License: ${company.trade_license_number}\nBusiness Activity: ${data.businessActivity}\nFinancial Year: Month ${data.financialYearStartMonth} to Month ${data.financialYearEndMonth}\nReported Annual Revenue: ${data.annualRevenueAED.toFixed(2)} AED\nAuthorized Signatory: ${data.authorizedSignatory}\n\nPrepared under UAE Federal Decree-Law No. 47 of 2022 (${approvedRules.version}). Requires explicit Admin approval before EmaraTax submission.`;
 
   const { data: inserted, error: insErr } = await supabase
     .from('corporate_tax_registrations')
@@ -107,7 +108,7 @@ router.post('/', validateBody(ctRegSchema), async (req: AuthRequest, res: Respon
       supporting_document_ids: docs.map((d) => d.id),
       mandatory_validation_errors: mandatoryValidationErrors,
       declaration_content: declarationContent,
-      rule_version: CURRENT_TAX_RULE_VERSION,
+      rule_version: approvedRules.version,
       status: 'draft',
     })
     .select('*')
