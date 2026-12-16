@@ -1,5 +1,7 @@
 import { getSupabaseAdmin } from '../config/supabase';
 
+export type AuditStatus = 'success' | 'failure' | 'blocked';
+
 export async function recordAudit(params: {
   actorId?: string;
   actorEmail: string;
@@ -9,6 +11,10 @@ export async function recordAudit(params: {
   entityType: string;
   entityId?: string;
   details?: Record<string, unknown>;
+  previousValues?: Record<string, unknown> | null;
+  newValues?: Record<string, unknown> | null;
+  status?: AuditStatus;
+  requestId?: string;
   ipAddress?: string;
   userAgent?: string;
 }): Promise<void> {
@@ -22,6 +28,10 @@ export async function recordAudit(params: {
     entity_type: params.entityType,
     entity_id: params.entityId || null,
     details: params.details || null,
+    previous_values: params.previousValues || null,
+    new_values: params.newValues || null,
+    status: params.status || 'success',
+    request_id: params.requestId || null,
     ip_address: params.ipAddress || null,
     user_agent: params.userAgent || null,
   });

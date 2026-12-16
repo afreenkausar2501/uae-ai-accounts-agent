@@ -18,16 +18,29 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
     implementation: () => crypto.randomUUID(),
   });
 
-  // Load actual schema DDL (strip plpgsql DO block & trigger boilerplate unsupported by pg-mem)
+  // Load schema DDLs (strip plpgsql DO blocks, RLS policies, storage DDL & trigger boilerplate unsupported by pg-mem)
+  const sanitizeForPgMem = (sql: string) =>
+    sql
+      .replace(/CREATE EXTENSION IF NOT EXISTS pgcrypto;/gi, '')
+      .replace(/CREATE OR REPLACE FUNCTION[\s\S]*?\$\$[\s\S]*?\$\$(?:\s*LANGUAGE\s+\w+)?;?/gi, '')
+      .replace(/DO \$\$[\s\S]*?END \$\$;/gi, '')
+      .replace(/DROP TRIGGER IF EXISTS[^;]*;/gi, '')
+      .replace(/CREATE TRIGGER[^;]*EXECUTE FUNCTION[^;]*;/gi, '')
+      .replace(/ALTER TABLE[^;]*ENABLE ROW LEVEL SECURITY;/gi, '')
+      .replace(/DROP POLICY IF EXISTS[^;]*;/gi, '')
+      .replace(/CREATE POLICY[^;]*;/gi, '')
+      .replace(/INSERT INTO storage\.buckets[^;]*;/gi, '')
+      .replace(/CREATE UNIQUE INDEX IF NOT EXISTS idx_tax_rule_versions_single_active[^;]*;/gi, '')
+      .replace(/::jsonb/gi, '');
+
   const schemaPath = path.resolve(__dirname, '../../../../supabase/migrations/202612140001_initial_schema.sql');
   const rawSql = fs.readFileSync(schemaPath, 'utf8');
-  const sanitizedSql = rawSql
-    .replace(/CREATE EXTENSION IF NOT EXISTS pgcrypto;/gi, '')
-    .replace(/CREATE OR REPLACE FUNCTION public\.set_updated_at\(\)[\s\S]*?\$\$ LANGUAGE plpgsql;/gi, '')
-    .replace(/DO \$\$[\s\S]*?END \$\$;/gi, '')
-    .replace(/::jsonb/gi, '');
+  pgDb.public.none(sanitizeForPgMem(rawSql));
 
-  pgDb.public.none(sanitizedSql);
+  const mig0004Path = path.resolve(__dirname, '../../../../supabase/migrations/202612160004_backups_tax_rules_audit.sql');
+  if (fs.existsSync(mig0004Path)) {
+    pgDb.public.none(sanitizeForPgMem(fs.readFileSync(mig0004Path, 'utf8')));
+  }
 
   const JSONB_COLS = new Set([
     'entry_history',
@@ -44,6 +57,10 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
     'suggested_fields',
     'payload_snapshot',
     'details',
+    'rules_payload',
+    'table_counts',
+    'previous_values',
+    'new_values',
   ]);
 
   const formatParam = (val: unknown, colName?: string): string => {
@@ -272,6 +289,13 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
           return { data: rows, count: rows.length, error: null };
         }
 
+        if ((this.op === 'update' || this.op === 'delete') && this.table === 'audit_logs') {
+          return {
+            data: null,
+            error: { message: 'audit_logs table is strictly append-only and immutable', code: '42501' },
+          };
+        }
+
         if (this.op === 'insert' || this.op === 'upsert') {
           const list = Array.isArray(this.payload) ? this.payload : [this.payload!];
           const insertedAll: Record<string, any>[] = [];
@@ -333,13 +357,187 @@ export function createPgMemSupabaseClient(): { client: SupabaseClient; pgDb: Ret
     }
   }
 
+  const storageBuckets = new Map<string, { id: string; name: string; public: boolean; file_size_limit?: number }>([
+    ['company-documents', { id: 'company-documents', name: 'company-documents', public: false }],
+    ['generated-documents', { id: 'generated-documents', name: 'generated-documents', public: false }],
+    ['authorized-stamps', { id: 'authorized-stamps', name: 'authorized-stamps', public: false }],
+    ['database-backups', { id: 'database-backups', name: 'database-backups', public: false }],
+  ]);
+  const storageObjects = new Map<string, { bucket: string; path: string; buffer: Buffer; contentType: string; createdAt: string }>();
+
+  const RESTORE_DELETE_ORDER = [
+    'notifications',
+    'ai_actions',
+    'ai_messages',
+    'ai_conversations',
+    'approvals',
+    'deregistration_declarations',
+    'deregistrations',
+    'fta_reconsideration_letters',
+    'compliance_tasks',
+    'compliance_records',
+    'corporate_tax_filing_reviews',
+    'corporate_tax_registrations',
+    'vat_filing_reviews',
+    'vat_registrations',
+    'vat_declarations',
+    'invoice_items',
+    'invoices',
+    'reconciliation_matches',
+    'reconciliations',
+    'bank_transactions',
+    'bank_statements',
+    'suppliers',
+    'customers',
+    'financial_records',
+    'generated_documents',
+    'company_signatures',
+    'company_stamps',
+    'company_documents',
+    'companies',
+  ];
+  const RESTORE_INSERT_ORDER = [...RESTORE_DELETE_ORDER].reverse();
+
   const fakeClient = {
     from: (table: string) => new QueryBuilder(table),
+    rpc: async (fnName: string, args: Record<string, unknown> = {}) => {
+      if (fnName !== 'restore_database_snapshot') {
+        return { data: null, error: { message: `Unknown RPC: ${fnName}` } };
+      }
+      const snapshot = (args.p_snapshot || {}) as Record<string, unknown[]>;
+      // Take an atomic memory backup before modifying tables so any failure rolls back cleanly
+      const preState = new Map<string, Record<string, any>[]>();
+      for (const tbl of RESTORE_DELETE_ORDER) {
+        preState.set(tbl, pgDb.public.many(`SELECT * FROM public.${tbl}`));
+      }
+      const restoreColTypes: Record<string, string[]> = {};
+      void restoreColTypes;
+
+      try {
+        if (Array.isArray(snapshot.admins)) {
+          for (const adminRow of snapshot.admins as Record<string, unknown>[]) {
+            const exists = pgDb.public.many(`SELECT id FROM public.admins WHERE id = ${formatParam(adminRow.id)}`);
+            if (exists.length === 0) {
+              const keys = Object.keys(adminRow);
+              const vals = keys.map((k) => adminRow[k]);
+              const ph = keys.map((_, i) => `$${i + 1}`).join(', ');
+              runSql(`INSERT INTO public.admins (${keys.join(', ')}) VALUES (${ph})`, vals, keys);
+            }
+          }
+        }
+
+        for (const tbl of RESTORE_DELETE_ORDER) {
+          pgDb.public.none(`DELETE FROM public.${tbl}`);
+        }
+
+        const restoredCounts: Record<string, number> = {};
+        for (const tbl of RESTORE_INSERT_ORDER) {
+          const tblRows = Array.isArray(snapshot[tbl]) ? (snapshot[tbl] as Record<string, unknown>[]) : [];
+          for (const row of tblRows) {
+            const keys = Object.keys(row);
+            const vals = keys.map((k) => row[k]);
+            const ph = keys.map((_, i) => `$${i + 1}`).join(', ');
+            runSql(`INSERT INTO public.${tbl} (${keys.join(', ')}) VALUES (${ph})`, vals, keys);
+          }
+          restoredCounts[tbl] = tblRows.length;
+        }
+
+        if (Array.isArray(snapshot.audit_logs)) {
+          for (const logRow of snapshot.audit_logs as Record<string, unknown>[]) {
+            const exists = pgDb.public.many(`SELECT id FROM public.audit_logs WHERE id = ${formatParam(logRow.id)}`);
+            if (exists.length === 0) {
+              const keys = Object.keys(logRow);
+              const vals = keys.map((k) => logRow[k]);
+              const ph = keys.map((_, i) => `$${i + 1}`).join(', ');
+              runSql(`INSERT INTO public.audit_logs (${keys.join(', ')}) VALUES (${ph})`, vals, keys);
+            }
+          }
+        }
+
+        return { data: { restoredCounts }, error: null };
+      } catch (err: any) {
+        // Atomic rollback to preState on any error
+        for (const tbl of RESTORE_DELETE_ORDER) {
+          pgDb.public.none(`DELETE FROM public.${tbl}`);
+        }
+        for (const tbl of RESTORE_INSERT_ORDER) {
+          for (const row of preState.get(tbl) || []) {
+            const keys = Object.keys(row);
+            const vals = keys.map((k) => row[k]);
+            const ph = keys.map((_, i) => `$${i + 1}`).join(', ');
+            runSql(`INSERT INTO public.${tbl} (${keys.join(', ')}) VALUES (${ph})`, vals, keys);
+          }
+        }
+        return { data: null, error: { message: err?.message || 'Snapshot restore failed and was rolled back' } };
+      }
+    },
     storage: {
-      from: (_bucket: string) => ({
-        upload: async () => ({ data: null, error: { message: 'Local fallback in test mode' } }),
-        download: async () => ({ data: null, error: { message: 'Local fallback in test mode' } }),
-        createSignedUrl: async () => ({ data: null, error: null }),
+      listBuckets: async () => ({ data: Array.from(storageBuckets.values()), error: null }),
+      getBucket: async (id: string) => {
+        const b = storageBuckets.get(id);
+        return b ? { data: b, error: null } : { data: null, error: { message: 'Bucket not found' } };
+      },
+      createBucket: async (id: string, opts?: { public?: boolean; fileSizeLimit?: number }) => {
+        const created = { id, name: id, public: Boolean(opts?.public), file_size_limit: opts?.fileSizeLimit };
+        storageBuckets.set(id, created);
+        return { data: created, error: null };
+      },
+      updateBucket: async (id: string, opts?: { public?: boolean }) => {
+        const existing = storageBuckets.get(id);
+        if (!existing) return { data: null, error: { message: 'Bucket not found' } };
+        const updated = { ...existing, public: Boolean(opts?.public) };
+        storageBuckets.set(id, updated);
+        return { data: updated, error: null };
+      },
+      from: (bucket: string) => ({
+        upload: async (objectPath: string, data: Buffer | Uint8Array | string, opts?: { contentType?: string; upsert?: boolean }) => {
+          if (!storageBuckets.has(bucket)) return { data: null, error: { message: `Bucket "${bucket}" not found` } };
+          const key = `${bucket}:${objectPath}`;
+          if (!opts?.upsert && storageObjects.has(key)) {
+            return { data: null, error: { message: 'The resource already exists' } };
+          }
+          const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+          storageObjects.set(key, {
+            bucket,
+            path: objectPath,
+            buffer: buf,
+            contentType: opts?.contentType || 'application/octet-stream',
+            createdAt: new Date().toISOString(),
+          });
+          return { data: { path: objectPath }, error: null };
+        },
+        download: async (objectPath: string) => {
+          const entry = storageObjects.get(`${bucket}:${objectPath}`);
+          if (!entry) return { data: null, error: { message: 'Object not found' } };
+          return {
+            data: {
+              arrayBuffer: async () => entry.buffer.buffer.slice(entry.buffer.byteOffset, entry.buffer.byteOffset + entry.buffer.byteLength),
+            },
+            error: null,
+          };
+        },
+        list: async (prefix = '') => {
+          if (!storageBuckets.has(bucket)) return { data: null, error: { message: `Bucket "${bucket}" not found` } };
+          const normalizedPrefix = prefix ? (prefix.endsWith('/') ? prefix : `${prefix}/`) : '';
+          const entries = Array.from(storageObjects.values())
+            .filter((o) => o.bucket === bucket && (!normalizedPrefix || o.path.startsWith(normalizedPrefix)))
+            .map((o) => ({
+              name: normalizedPrefix ? o.path.slice(normalizedPrefix.length) : o.path,
+              id: o.path,
+              created_at: o.createdAt,
+              metadata: { size: o.buffer.length, mimetype: o.contentType },
+            }));
+          return { data: entries, error: null };
+        },
+        createSignedUrl: async (objectPath: string, expiresIn: number) => {
+          if (!storageObjects.has(`${bucket}:${objectPath}`)) {
+            return { data: null, error: { message: 'Object not found' } };
+          }
+          return {
+            data: { signedUrl: `https://signed.local.test/storage/v1/object/sign/${bucket}/${objectPath}?expiresIn=${expiresIn}` },
+            error: null,
+          };
+        },
       }),
     },
   } as unknown as SupabaseClient;

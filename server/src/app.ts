@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -42,6 +43,14 @@ export function createApp() {
   );
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true }));
+
+  app.use((req, res, next) => {
+    const incoming = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim() : '';
+    const reqId = incoming || crypto.randomUUID();
+    (req as express.Request & { requestId?: string }).requestId = reqId;
+    res.setHeader('X-Request-Id', reqId);
+    next();
+  });
 
   const globalLimiter = rateLimit({
     windowMs: env.rateLimitWindowMs,

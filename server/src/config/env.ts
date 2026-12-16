@@ -37,6 +37,7 @@ export const env = {
     documents: process.env.SUPABASE_BUCKET_DOCUMENTS || 'company-documents',
     generated: process.env.SUPABASE_BUCKET_GENERATED || 'generated-documents',
     stamps: process.env.SUPABASE_BUCKET_STAMPS || 'authorized-stamps',
+    backups: process.env.SUPABASE_BUCKET_BACKUPS || 'database-backups',
   },
   supabaseSignedUrlTtlSeconds: Number(process.env.SUPABASE_SIGNED_URL_TTL_SECONDS || 300),
   uploadDir: path.resolve(process.cwd(), process.env.UPLOAD_DIR || './storage/uploads'),

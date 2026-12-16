@@ -1,18 +1,38 @@
 import { Response } from 'express';
+import { z } from 'zod';
 import { createAsyncRouter } from '../utils/asyncRouter';
 import { AuthRequest } from '../middleware/auth';
 import { AppError } from '../middleware/errorHandler';
-import { getSupabaseAdmin, getSupabaseStatus } from '../config/supabase';
+import { validateBody } from '../middleware/validate';
+import { getSupabaseAdmin } from '../config/supabase';
 import { assertNoDbError } from '../db/mappers';
 import { createPrivateSignedUrl, readStoredFileBuffer } from '../services/storageService';
-import { createDatabaseBackup, listDatabaseBackups } from '../services/backupService';
-import { CURRENT_TAX_RULE_VERSION, UAE_TAX_RULES_REGISTRY } from '../config/uaeTaxRules';
+import {
+  authorizeBackupDownload,
+  createDatabaseBackup,
+  executeDatabaseRestore,
+  getSystemInfrastructureStatus,
+  listDatabaseBackups,
+  previewDatabaseRestore,
+  verifyBackupIntegrity,
+} from '../services/backupService';
+import {
+  createTaxRuleDraft,
+  createTaxRuleSchema,
+  listTaxRuleVersions,
+  transitionTaxRuleStatus,
+  updateTaxRuleDraft,
+  updateTaxRuleSchema,
+  validateTaxCalculationAgainstRule,
+} from '../services/taxRuleService';
 import { recordAudit } from '../services/auditService';
 
 const router = createAsyncRouter();
+const paramId = (req: AuthRequest): string => String(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id || '');
 
-router.get('/supabase-status', (_req: AuthRequest, res: Response) => {
-  res.json({ supabase: getSupabaseStatus() });
+router.get('/supabase-status', async (_req: AuthRequest, res: Response) => {
+  const status = await getSystemInfrastructureStatus();
+  res.json({ supabase: status });
 });
 
 router.get('/notifications', async (_req: AuthRequest, res: Response) => {
@@ -47,18 +67,27 @@ router.patch('/notifications/:id/read', async (req: AuthRequest, res: Response) 
   const { error } = await supabase
     .from('notifications')
     .update({ is_read: true, read_at: new Date().toISOString() })
-    .eq('id', req.params.id);
+    .eq('id', paramId(req));
 
   assertNoDbError(error, 'Mark notification read');
   res.json({ ok: true });
 });
 
+// Immutable Audit Trail
 router.get('/audit-logs', async (req: AuthRequest, res: Response) => {
   const supabase = getSupabaseAdmin();
   let query = supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(150);
-  if (typeof req.query.module === 'string' && req.query.module) {
-    query = query.eq('module', req.query.module);
+
+  if (typeof req.query.module === 'string' && req.query.module.trim()) {
+    query = query.eq('module', req.query.module.trim());
   }
+  if (typeof req.query.action === 'string' && req.query.action.trim()) {
+    query = query.eq('action', req.query.action.trim());
+  }
+  if (typeof req.query.status === 'string' && req.query.status.trim()) {
+    query = query.eq('status', req.query.status.trim());
+  }
+
   const { data, error } = await query;
   assertNoDbError(error, 'List audit logs');
 
@@ -73,19 +102,192 @@ router.get('/audit-logs', async (req: AuthRequest, res: Response) => {
     entityType: l.entity_type,
     entityId: l.entity_id,
     details: l.details,
+    previousValues: l.previous_values ?? null,
+    newValues: l.new_values ?? null,
+    status: l.status || 'success',
+    requestId: l.request_id ?? null,
+    ipAddress: l.ip_address ?? null,
     createdAt: l.created_at,
   }));
   res.json({ logs });
 });
 
-router.get('/tax-rules', (_req: AuthRequest, res: Response) => {
-  res.json({
-    currentVersion: CURRENT_TAX_RULE_VERSION,
-    versions: UAE_TAX_RULES_REGISTRY,
-  });
+// Explicitly block and audit any attempt to modify or delete immutable audit logs
+router.all(['/audit-logs/:id', '/audit-logs/*'], async (req: AuthRequest, res: Response) => {
+  if (req.method !== 'GET') {
+    await recordAudit({
+      actorId: req.admin!.id,
+      actorEmail: req.admin!.email,
+      module: 'system',
+      action: 'ATTEMPTED_AUDIT_LOG_MUTATION',
+      entityType: 'AuditLog',
+      entityId: paramId(req) || 'unknown',
+      status: 'blocked',
+      requestId: req.requestId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      details: { attemptedMethod: req.method },
+    });
+    res.status(403).json({ error: 'Audit logs are strictly immutable and cannot be edited or deleted.' });
+    return;
+  }
+  res.status(405).json({ error: 'Method not allowed' });
 });
 
-// Secure file downloads (authorized Admin only) — supports private Supabase Storage buckets & local files
+// UAE Tax Rules Version Management
+router.get('/tax-rules', async (_req: AuthRequest, res: Response) => {
+  const payload = await listTaxRuleVersions();
+  res.json(payload);
+});
+
+router.post('/tax-rules', validateBody(createTaxRuleSchema), async (req: AuthRequest, res: Response) => {
+  const created = await createTaxRuleDraft(req.admin!, req.body);
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'CREATE_TAX_RULE_VERSION',
+    entityType: 'TaxRuleVersion',
+    entityId: created.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    newValues: {
+      version: created.version,
+      effectiveFrom: created.effectiveFrom,
+      effectiveUntil: created.effectiveUntil,
+      approvalStatus: created.approvalStatus,
+      officialSourceReference: created.officialSourceReference,
+    },
+  });
+  res.status(201).json({ ruleVersion: created });
+});
+
+router.put('/tax-rules/:id', validateBody(updateTaxRuleSchema), async (req: AuthRequest, res: Response) => {
+  const { previous, updated } = await updateTaxRuleDraft(paramId(req), req.body);
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'UPDATE_TAX_RULE_VERSION',
+    entityType: 'TaxRuleVersion',
+    entityId: updated.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    previousValues: {
+      approvalStatus: previous.approvalStatus,
+      effectiveFrom: previous.effectiveFrom,
+      effectiveUntil: previous.effectiveUntil,
+      rulesPayload: previous.rulesPayload,
+    },
+    newValues: {
+      approvalStatus: updated.approvalStatus,
+      effectiveFrom: updated.effectiveFrom,
+      effectiveUntil: updated.effectiveUntil,
+      rulesPayload: updated.rulesPayload,
+    },
+  });
+  res.json({ ruleVersion: updated });
+});
+
+router.post('/tax-rules/:id/submit-review', async (req: AuthRequest, res: Response) => {
+  const { previous, updated } = await transitionTaxRuleStatus(paramId(req), req.admin!, 'submit_review');
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'SUBMIT_TAX_RULE_REVIEW',
+    entityType: 'TaxRuleVersion',
+    entityId: updated.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    previousValues: { version: previous.version, approvalStatus: previous.approvalStatus },
+    newValues: { version: updated.version, approvalStatus: updated.approvalStatus },
+  });
+  res.json({ ruleVersion: updated });
+});
+
+router.post('/tax-rules/:id/approve', async (req: AuthRequest, res: Response) => {
+  const { previous, updated } = await transitionTaxRuleStatus(paramId(req), req.admin!, 'approve');
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'APPROVE_TAX_RULE_VERSION',
+    entityType: 'TaxRuleVersion',
+    entityId: updated.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    previousValues: { version: previous.version, approvalStatus: previous.approvalStatus },
+    newValues: {
+      version: updated.version,
+      approvalStatus: updated.approvalStatus,
+      approvedBy: updated.approvedByEmail,
+      approvedAt: updated.approvedAt,
+    },
+  });
+  res.json({ ruleVersion: updated });
+});
+
+router.post('/tax-rules/:id/reject', async (req: AuthRequest, res: Response) => {
+  const { previous, updated } = await transitionTaxRuleStatus(paramId(req), req.admin!, 'reject');
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'REJECT_TAX_RULE_VERSION',
+    entityType: 'TaxRuleVersion',
+    entityId: updated.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    previousValues: { version: previous.version, approvalStatus: previous.approvalStatus },
+    newValues: { version: updated.version, approvalStatus: updated.approvalStatus },
+  });
+  res.json({ ruleVersion: updated });
+});
+
+router.post('/tax-rules/:id/activate', async (req: AuthRequest, res: Response) => {
+  const { previous, updated } = await transitionTaxRuleStatus(paramId(req), req.admin!, 'activate');
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'tax-rules',
+    action: 'ACTIVATE_TAX_RULE_VERSION',
+    entityType: 'TaxRuleVersion',
+    entityId: updated.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    previousValues: { version: previous.version, approvalStatus: previous.approvalStatus, isActive: previous.isActive },
+    newValues: { version: updated.version, approvalStatus: updated.approvalStatus, isActive: updated.isActive },
+  });
+  res.json({ ruleVersion: updated });
+});
+
+const validateCalcSchema = z.object({
+  ruleVersion: z.string().optional(),
+  taxPeriodEnd: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  trailing12MonthsTaxableTurnoverAED: z.number().nonnegative().optional(),
+  expectedNext30DaysTaxableTurnoverAED: z.number().nonnegative().optional(),
+  accountingProfitAED: z.number().optional(),
+  annualRevenueAED: z.number().nonnegative().optional(),
+  nonDeductibleAddBacksAED: z.number().nonnegative().optional(),
+  entertainmentExpensesAED: z.number().nonnegative().optional(),
+  electSmallBusinessRelief: z.boolean().optional(),
+});
+
+router.post('/tax-rules/validate-calculation', validateBody(validateCalcSchema), async (req: AuthRequest, res: Response) => {
+  const validation = await validateTaxCalculationAgainstRule(req.body);
+  res.json({ validation });
+});
+
+// Secure file downloads (authorized Admin only + immutable audit trail)
 router.get('/files/generated/:id', async (req: AuthRequest, res: Response) => {
   const supabase = getSupabaseAdmin();
   const { data: doc, error } = await supabase
@@ -102,6 +304,21 @@ router.get('/files/generated/:id', async (req: AuthRequest, res: Response) => {
     filePath: doc.file_path,
     storageBucket: doc.storage_bucket || undefined,
   });
+
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    companyId: doc.company_id || undefined,
+    module: 'documents',
+    action: 'ACCESS_SENSITIVE_DOCUMENT',
+    entityType: 'GeneratedDocument',
+    entityId: doc.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    details: { fileName: doc.file_name, bucket: doc.storage_bucket || 'local' },
+  });
+
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `inline; filename="${doc.file_name}"`);
   res.send(fileBuffer);
@@ -122,6 +339,20 @@ router.get('/files/generated/:id/signed-url', async (req: AuthRequest, res: Resp
     filePath: doc.file_path,
     storageBucket: doc.storage_bucket || undefined,
   });
+
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    companyId: doc.company_id || undefined,
+    module: 'documents',
+    action: 'GENERATE_DOCUMENT_SIGNED_URL',
+    entityType: 'GeneratedDocument',
+    entityId: doc.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+  });
+
   res.json({ signedUrl });
 });
 
@@ -141,6 +372,21 @@ router.get('/files/document/:id', async (req: AuthRequest, res: Response) => {
     filePath: doc.file_path,
     storageBucket: doc.storage_bucket || undefined,
   });
+
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    companyId: doc.company_id || undefined,
+    module: 'documents',
+    action: 'ACCESS_SENSITIVE_DOCUMENT',
+    entityType: 'CompanyDocument',
+    entityId: doc.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    details: { fileName: doc.file_name, bucket: doc.storage_bucket || 'local' },
+  });
+
   res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
   res.setHeader('Content-Disposition', `inline; filename="${doc.file_name}"`);
   res.send(fileBuffer);
@@ -161,26 +407,193 @@ router.get('/files/stamp/:id', async (req: AuthRequest, res: Response) => {
     filePath: asset.file_path,
     storageBucket: asset.storage_bucket || undefined,
   });
+
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    companyId: asset.company_id || undefined,
+    module: 'stamp-sign',
+    action: 'ACCESS_SENSITIVE_STAMP_SIGNATURE',
+    entityType: kind === 'company_signatures' ? 'CompanySignature' : 'CompanyStamp',
+    entityId: asset.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+  });
+
   res.setHeader('Content-Type', asset.mime_type || 'image/png');
   res.send(fileBuffer);
 });
 
-router.get('/backups', (_req: AuthRequest, res: Response) => {
-  res.json({ backups: listDatabaseBackups() });
+// Database Backups (Supabase Storage private bucket: database-backups)
+router.get('/backups', async (_req: AuthRequest, res: Response) => {
+  const backups = await listDatabaseBackups();
+  res.json({ backups });
 });
 
 router.post('/backups', async (req: AuthRequest, res: Response) => {
-  const backup = await createDatabaseBackup();
+  try {
+    const backup = await createDatabaseBackup(req.admin!, typeof req.body?.notes === 'string' ? req.body.notes : undefined);
+    await recordAudit({
+      actorId: req.admin!.id,
+      actorEmail: req.admin!.email,
+      module: 'backups',
+      action: 'CREATE_DATABASE_BACKUP',
+      entityType: 'DatabaseBackup',
+      entityId: backup.id,
+      status: 'success',
+      requestId: req.requestId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      newValues: {
+        fileName: backup.fileName,
+        sizeBytes: backup.sizeBytes,
+        checksumSha256: backup.checksumSha256,
+        storageBucket: backup.storageBucket,
+        backupStatus: backup.backupStatus,
+      },
+    });
+    res.status(201).json({ backup });
+  } catch (err) {
+    await recordAudit({
+      actorId: req.admin!.id,
+      actorEmail: req.admin!.email,
+      module: 'backups',
+      action: 'CREATE_DATABASE_BACKUP',
+      entityType: 'DatabaseBackup',
+      status: 'failure',
+      requestId: req.requestId,
+      ipAddress: req.ip,
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    throw err;
+  }
+});
+
+router.post('/backups/:id/verify', async (req: AuthRequest, res: Response) => {
+  const id = paramId(req);
+  const result = await verifyBackupIntegrity(id);
+  const passed =
+    result.integrity.fileExists &&
+    result.integrity.checksumValid &&
+    result.integrity.jsonValid &&
+    result.integrity.versionValid &&
+    result.integrity.schemaValid;
+
   await recordAudit({
     actorId: req.admin!.id,
     actorEmail: req.admin!.email,
-    module: 'system',
-    action: 'CREATE_DATABASE_BACKUP',
-    entityType: 'Backup',
-    entityId: backup.fileName,
+    module: 'backups',
+    action: 'VERIFY_DATABASE_BACKUP',
+    entityType: 'DatabaseBackup',
+    entityId: id,
+    status: passed ? 'success' : 'failure',
+    requestId: req.requestId,
     ipAddress: req.ip,
+    newValues: {
+      backupStatus: result.backup.backupStatus,
+      checksumValid: result.integrity.checksumValid,
+      schemaValid: result.integrity.schemaValid,
+      errors: result.integrity.errors,
+    },
   });
-  res.status(201).json({ backup });
+  res.json(result);
+});
+
+router.get('/backups/:id/download', async (req: AuthRequest, res: Response) => {
+  const { backup, signedUrl, buffer } = await authorizeBackupDownload(paramId(req));
+
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'backups',
+    action: 'DOWNLOAD_DATABASE_BACKUP',
+    entityType: 'DatabaseBackup',
+    entityId: backup.id,
+    status: 'success',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    userAgent: req.get('user-agent'),
+    details: { fileName: backup.fileName, checksumSha256: backup.checksumSha256 },
+  });
+
+  if (req.query.stream === '1') {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${backup.fileName}"`);
+    res.send(buffer);
+    return;
+  }
+
+  res.json({
+    fileName: backup.fileName,
+    sizeBytes: backup.sizeBytes,
+    checksumSha256: backup.checksumSha256,
+    signedUrl,
+    downloadPath: `/api/system/backups/${backup.id}/download?stream=1`,
+  });
+});
+
+router.post('/backups/:id/restore-preview', async (req: AuthRequest, res: Response) => {
+  const id = paramId(req);
+  const preview = await previewDatabaseRestore(id);
+  await recordAudit({
+    actorId: req.admin!.id,
+    actorEmail: req.admin!.email,
+    module: 'backups',
+    action: 'PREVIEW_DATABASE_RESTORE',
+    entityType: 'DatabaseBackup',
+    entityId: id,
+    status: preview.canRestore ? 'success' : 'failure',
+    requestId: req.requestId,
+    ipAddress: req.ip,
+    details: { fileName: preview.backup.fileName, canRestore: preview.canRestore, errors: preview.integrity.errors },
+  });
+  res.json({ preview });
+});
+
+const restoreSchema = z.object({
+  confirmPhrase: z.string().min(1),
+  confirmFileName: z.string().min(1),
+});
+
+router.post('/backups/:id/restore', validateBody(restoreSchema), async (req: AuthRequest, res: Response) => {
+  const id = paramId(req);
+  try {
+    const result = await executeDatabaseRestore(id, req.admin!, req.body);
+    await recordAudit({
+      actorId: req.admin!.id,
+      actorEmail: req.admin!.email,
+      module: 'backups',
+      action: 'RESTORE_DATABASE_BACKUP',
+      entityType: 'DatabaseBackup',
+      entityId: id,
+      status: 'success',
+      requestId: req.requestId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      previousValues: { preRestoreSafetyBackup: result.preRestoreBackup.fileName },
+      newValues: {
+        restoredFileName: result.restoredBackup.fileName,
+        restoredCounts: result.restoredCounts,
+      },
+    });
+    res.json(result);
+  } catch (err) {
+    await recordAudit({
+      actorId: req.admin!.id,
+      actorEmail: req.admin!.email,
+      module: 'backups',
+      action: 'RESTORE_DATABASE_BACKUP',
+      entityType: 'DatabaseBackup',
+      entityId: id,
+      status: 'failure',
+      requestId: req.requestId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent'),
+      details: { error: err instanceof Error ? err.message : String(err) },
+    });
+    throw err;
+  }
 });
 
 export default router;

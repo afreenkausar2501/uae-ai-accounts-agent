@@ -7,6 +7,7 @@ import { IAdmin } from '../types/models';
 
 export interface AuthRequest extends Request {
   admin?: IAdmin;
+  requestId?: string;
 }
 
 export interface JwtPayload {
